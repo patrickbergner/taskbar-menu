@@ -656,7 +656,11 @@ func (a *appState) showMenu(cursor POINT) {
 
 	p := resolvePlacement(cursor, a.cfg.Anchor)
 	a.ensureBuilt(p.dpi, p.work)
-	a.invoke(a.track(a.menu, p))
+	cmd := a.track(a.menu, p)
+	// Ctrl+Shift+click is how Start, the taskbar and the Run dialog say "run as
+	// administrator", so it means the same here. Read straight after the menu
+	// closes, while the thread's key state is still that of the choosing click.
+	a.invoke(cmd, keyDown(vkControl) && keyDown(vkShift))
 }
 
 // iconCacheMax bounds the icons a long-lived session accumulates. A process has
@@ -695,7 +699,7 @@ func (a *appState) showTrayMenu(cursor POINT) {
 	a.reload(false)
 	p := resolvePlacement(cursor, a.cfg.Anchor)
 	a.ensureBuilt(p.dpi, p.work)
-	a.invoke(a.track(a.trayMenu, p))
+	a.invoke(a.track(a.trayMenu, p), false) // maintenance commands; nothing to elevate
 }
 
 // track displays a menu and returns the chosen command id.
@@ -770,7 +774,10 @@ func (a *appState) onInitMenuPopup(menu syscall.Handle) {
 	a.applyMenuBackground(menu)
 }
 
-func (a *appState) invoke(id uint32) {
+// invoke runs the chosen entry. asAdmin is the Ctrl+Shift request to elevate
+// it; a built-in action ignores it, since power actions and the maintenance
+// commands have nothing to run as administrator.
+func (a *appState) invoke(id uint32, asAdmin bool) {
 	if id == 0 {
 		return
 	}
@@ -782,7 +789,11 @@ func (a *appState) invoke(id uint32) {
 		n.action()
 		return
 	}
-	if err := launch(n); err != nil {
+	if n.batch != nil {
+		a.launchAll(n.batch, asAdmin)
+		return
+	}
+	if err := launch(n, a.hwnd, asAdmin); err != nil {
 		a.notify(windowTitle, fmt.Sprintf(ui.NotifyLaunchFailedFormat, n.label, err.Error()), niifError)
 	}
 }

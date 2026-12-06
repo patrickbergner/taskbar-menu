@@ -49,6 +49,11 @@ type StringTable struct {
 	NotifyReloadedFormat         string `json:"notifyReloadedFormat"`         // %s file
 	NotifyPowerFailedFormat      string `json:"notifyPowerFailedFormat"`      // %s verb, %s error
 
+	// LaunchCannotElevate stands in for Windows' own error text when an entry
+	// asked to run as administrator has no way to (a document, typically). It
+	// follows "<target>: " inside NotifyLaunchFailedFormat's %s error.
+	LaunchCannotElevate string `json:"launchCannotElevate"`
+
 	TooltipFormat         string `json:"tooltipFormat"`         // %s brand, %s file
 	TooltipErrorFormat    string `json:"tooltipErrorFormat"`    // %s brand, %s file
 	TooltipWarningsFormat string `json:"tooltipWarningsFormat"` // %s brand, %s file, %d count

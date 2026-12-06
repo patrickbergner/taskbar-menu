@@ -291,6 +291,9 @@ func (c *Config) normLaunchers() {
 					d := confirmDefault(e.id)
 					l.Confirm = &d
 				}
+				if l.Elevated {
+					c.warn("%s (%q): elevated does not apply to a power action", where, l.Id)
+				}
 			case kindDyn:
 				// A launcher is a flat target by definition; there is nowhere for
 				// a submenu to open from a taskbar button.
@@ -552,6 +555,15 @@ func (c *Config) normItems(items []Item, path string) []Item {
 
 		if it.Confirm != nil && !it.isPowerAction() {
 			c.warn("%s (%q): confirm only applies to a power action", where, it.Label)
+		}
+
+		// elevated belongs to something that is launched. A submenu, a folder
+		// listing and a power action launch nothing themselves, and the entries
+		// below a submenu do not inherit it: Ctrl+Shift+click is the way to
+		// elevate one of those on the spot. A surviving Special is always one
+		// of these two kinds, since a kindExec special has been desugared.
+		if it.Elevated && (len(it.Items) > 0 || it.Folder != "" || it.Special != "") {
+			c.warn("%s (%q): elevated only applies to an entry that launches something", where, it.Label)
 		}
 
 		if it.OpenAll && len(it.Items) == 0 {

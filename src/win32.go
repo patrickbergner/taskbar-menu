@@ -106,6 +106,7 @@ var (
 	procGetMenuItemCount              = user32.NewProc("GetMenuItemCount")
 	procGetMenuItemInfoW              = user32.NewProc("GetMenuItemInfoW")
 	procGetMenuItemRect               = user32.NewProc("GetMenuItemRect")
+	procGetKeyState                   = user32.NewProc("GetKeyState")
 
 	procCreateSolidBrush      = gdi32.NewProc("CreateSolidBrush")
 	procCreateFontIndirectW   = gdi32.NewProc("CreateFontIndirectW")
@@ -187,6 +188,10 @@ const (
 
 	wmRButtonUp = 0x0205
 	wmLButtonUp = 0x0202
+
+	// Virtual-key codes, for keyDown.
+	vkShift   = 0x10
+	vkControl = 0x11
 
 	swpNoSize     = 0x0001
 	swpNoZOrder   = 0x0004
@@ -723,6 +728,16 @@ func allowSetForegroundWindow(pid uint32) {
 
 func setForegroundWindow(h syscall.Handle) {
 	procSetForegroundWindow.Call(uintptr(h))
+}
+
+// keyDown reports whether a key was held as of the last input message this
+// thread took from its queue. That is GetKeyState rather than GetAsyncKeyState
+// on purpose: right after TrackPopupMenuEx returns, "the last input message" is
+// the click or Enter that chose the entry, so a key let go a moment later still
+// counts -- the state that matters is the one at the moment of choosing.
+func keyDown(vk int32) bool {
+	r, _, _ := procGetKeyState.Call(uintptr(vk))
+	return int16(r) < 0 // high-order bit set: down
 }
 
 func moveWindowTo(h syscall.Handle, x, y int32) {

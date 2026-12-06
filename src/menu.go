@@ -42,6 +42,11 @@ type node struct {
 	id     uint32
 	data   uintptr // dwItemData: index into appState.flat, offset by one
 	action func()  // built-in command; when set, takes precedence over exec
+
+	// batch makes this an "Open all" entry: one click launches every node in
+	// it. A field rather than an action closure because the click carries a
+	// choice the closure could not see -- Ctrl+Shift elevates the whole batch.
+	batch []*node
 }
 
 // hasSubmenu reports whether the entry opens a flyout.
@@ -128,10 +133,7 @@ func (a *appState) withOpenAll(children []*node) []*node {
 	if len(targets) == 0 {
 		return children
 	}
-	open := a.registerCommand(&node{
-		label:  ui.OpenAll,
-		action: func() { a.launchAll(targets) },
-	})
+	open := a.registerCommand(&node{label: ui.OpenAll, batch: targets})
 	sep := &node{separator: true, disabled: true}
 	a.register(sep)
 	return append([]*node{open, sep}, children...)
@@ -161,10 +163,11 @@ func collectLaunchTargets(nodes []*node) []*node {
 
 // launchAll runs every target in turn. A failure is reported the same way a
 // single entry's is, rather than aborting the rest -- one bad path in a batch
-// of ten should not silently swallow the other nine.
-func (a *appState) launchAll(targets []*node) {
+// of ten should not silently swallow the other nine. asAdmin is passed to each
+// launch as is, so Ctrl+Shift on "Open all" elevates every target that can be.
+func (a *appState) launchAll(targets []*node, asAdmin bool) {
 	for _, n := range targets {
-		if err := launch(n); err != nil {
+		if err := launch(n, a.hwnd, asAdmin); err != nil {
 			a.notify(windowTitle, fmt.Sprintf(ui.NotifyLaunchFailedFormat, n.label, err.Error()), niifError)
 		}
 	}

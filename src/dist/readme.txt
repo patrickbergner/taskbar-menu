@@ -108,7 +108,8 @@ Entries
   icon        default automatic. An .ico path, or "file,index". See
               ICONS.
   cwd         working directory.
-  elevated    default false. Launch with the runas verb (UAC prompt).
+  elevated    default false. Launch with the runas verb (UAC prompt). See
+              RUNNING AS ADMINISTRATOR.
   show        default "normal". normal | minimized | maximized | hidden.
   confirm     default depends. Only for a power action special. Ask
               before acting. See POWER ACTIONS.
@@ -191,6 +192,34 @@ Start-menu app, Store apps included:
 appId is an alternative to exec; if both are set, appId wins.
 
 The icon resolves automatically to the app's package logo.
+
+
+RUNNING AS ADMINISTRATOR
+------------------------------------------------------------------------------
+
+An entry runs elevated in one of two ways:
+
+  - "elevated": true in the config, for an entry that always needs admin
+    rights.
+  - Ctrl+Shift+click for a single run, the same shortcut Start and the
+    taskbar use. It works on every entry, including those in folder, Start
+    Menu and All Apps submenus, which have no config entry to set elevated
+    on. Ctrl+Shift+click on "Open all" elevates every entry it launches.
+
+Either way, Windows asks for consent first.
+
+Elevation only means something for a program. A folder, a URL or a Settings
+page opens as usual when Ctrl+Shift-clicked. A document cannot be elevated:
+its file type has no "Run as administrator" verb, so a notification says so,
+rather than the document opening without admin rights.
+
+elevated belongs to an entry that launches something. On a submenu, a folder
+or a power action it is ignored with a warning, and the entries of a submenu
+do not inherit it.
+
+A pinned launcher needs nothing extra: Ctrl+Shift+click on its taskbar
+button and Windows starts it elevated. The UAC prompt then names Taskbar Menu
+rather than the target, since that is what the shortcut runs.
 
 
 ICONS

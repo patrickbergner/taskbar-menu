@@ -55,8 +55,8 @@ func TestBuildNodesOpenAllPrependsEntryAndSeparator(t *testing.T) {
 			t.Fatalf("children = %v, want %v", got, want)
 		}
 	}
-	if children[0].action == nil {
-		t.Error("Open all entry has no action")
+	if len(children[0].batch) != 2 {
+		t.Errorf("Open all entry launches %d targets, want 2", len(children[0].batch))
 	}
 	if !children[1].separator {
 		t.Error("second entry should be the separator below Open all")

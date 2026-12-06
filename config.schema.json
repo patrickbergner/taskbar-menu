@@ -191,7 +191,7 @@
                 "elevated": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Launch via the runas verb, producing a UAC prompt."
+                    "description": "Launch via the runas verb, producing a UAC prompt. Only for an entry that launches something: ignored with a warning on a submenu, a folder or a power action. Ctrl+Shift+click elevates any entry for a single run."
                 },
                 "show": {
                     "enum": [
@@ -304,7 +304,7 @@
                 "elevated": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Launch via the runas verb, producing a UAC prompt."
+                    "description": "Launch via the runas verb, producing a UAC prompt. Only for an entry that launches something: ignored with a warning on a submenu, a folder or a power action. Ctrl+Shift+click elevates any entry for a single run."
                 },
                 "show": {
                     "enum": [
