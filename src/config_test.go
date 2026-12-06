@@ -392,3 +392,38 @@ func TestStampDetectsChange(t *testing.T) {
 		t.Error("a missing file must not compare equal to an existing one")
 	}
 }
+
+// elevated on something that launches nothing itself is ignored, and like every
+// other ignored key it says so. A kindExec special is a real target and must not
+// warn -- "Environment Variables (System)" elevated is the documented example.
+func TestElevatedWarnsWhereItCannotApply(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		warn bool
+	}{
+		{"exec", `{"items":[{"label":"A","exec":"a.exe","elevated":true}]}`, false},
+		{"exec special", `{"items":[{"special":"environmentVariables","elevated":true}]}`, false},
+		{"submenu", `{"items":[{"label":"S","elevated":true,"items":[{"label":"A","exec":"a.exe"}]}]}`, true},
+		{"folder", `{"items":[{"label":"F","folder":"C:/Windows","elevated":true}]}`, true},
+		{"dynamic special", `{"items":[{"special":"allApps","elevated":true}]}`, true},
+		{"power action", `{"items":[{"special":"lock","elevated":true}]}`, true},
+		{"power launcher", `{"items":[{"label":"A","exec":"a.exe"}],"launchers":[{"id":"l","special":"lock","elevated":true}]}`, true},
+		{"exec launcher", `{"items":[{"label":"A","exec":"a.exe"}],"launchers":[{"id":"l","exec":"a.exe","elevated":true}]}`, false},
+	}
+	for _, c := range cases {
+		cfg, err := LoadConfig(writeConfig(t, c.body))
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		got := false
+		for _, w := range cfg.Warnings {
+			if strings.Contains(w, "elevated") {
+				got = true
+			}
+		}
+		if got != c.warn {
+			t.Errorf("%s: elevated warning = %v, want %v (warnings: %q)", c.name, got, c.warn, cfg.Warnings)
+		}
+	}
+}

@@ -20,6 +20,7 @@
     "notifyReloadedWarningsFormat": "Reloaded %s with %d warning(s)",
     "notifyReloadedFormat": "Reloaded %s",
     "notifyPowerFailedFormat": "Could not %s\n%s",
+    "launchCannotElevate": "cannot be run as administrator",
 
     "tooltipFormat": "%s — %s",
     "tooltipErrorFormat": "%s — %s — config error",

@@ -4,13 +4,17 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
 )
 
-const errorCancelled = syscall.Errno(1223) // ERROR_CANCELLED: user dismissed UAC
+const (
+	errorCancelled     = syscall.Errno(1223) // ERROR_CANCELLED: user dismissed UAC
+	errorNoAssociation = syscall.Errno(1155) // ERROR_NO_ASSOCIATION: also what an unregistered verb gives
+)
 
 // appsFolderPrefix is the shell moniker that turns an AppUserModelID into
 // something ShellExecuteEx can launch. A Microsoft Store (packaged) app has no
@@ -34,9 +38,20 @@ func launchTarget(n *node) string {
 // in Explorer, an https:// URL in the browser and a Store app's AppsFolder
 // moniker its activation, all with no special-casing here; "runas" elevates;
 // nShow carries the window state; lpDirectory the working directory.
-func launch(n *node) error {
+//
+// owner is the window the UAC prompt belongs to; Windows uses it to decide that
+// the prompt answers something the user just did and may take the foreground,
+// rather than flashing on the taskbar. 0 is fine where there is no window (the
+// --launch shim, which is itself the foreground process at that point).
+//
+// asAdmin is the Ctrl+Shift+click request: run this entry elevated even though
+// its config does not say so. It is dropped for a target that can never be
+// elevated (see canElevate), which then simply opens as it would on a plain
+// click.
+func launch(n *node, owner syscall.Handle, asAdmin bool) error {
+	elevate := n.elevated || (asAdmin && canElevate(n))
 	verb := (*uint16)(nil)
-	if n.elevated {
+	if elevate {
 		verb = utf16Ptr("runas")
 	}
 	target := launchTarget(n)
@@ -50,6 +65,7 @@ func launch(n *node) error {
 	var sei SHELLEXECUTEINFOW
 	sei.Size = uint32(unsafe.Sizeof(sei))
 	sei.Mask = seeMaskNoAsync | seeMaskFlagNoUI
+	sei.Wnd = owner
 	sei.Verb = verb
 	sei.File = file
 	sei.Parameters = params
@@ -68,9 +84,59 @@ func launch(n *node) error {
 		return nil
 	case errno == errorCancelled:
 		return nil // cancelling the UAC prompt is not a failure worth reporting
+	case elevate && errno == errorNoAssociation:
+		// The file type has no "runas" verb -- a document, typically. Windows
+		// words this as "no application is associated", which is true but
+		// reads as if the file could not be opened at all. Say what actually
+		// went wrong. Deliberately no quiet retry without elevation: whoever
+		// asked for admin rights would then work on believing they had them.
+		return fmt.Errorf("%s: %s", target, ui.LaunchCannotElevate)
 	default:
 		return fmt.Errorf("%s: %w", target, errno)
 	}
+}
+
+// canElevate reports whether running a target as administrator means anything,
+// which decides whether a Ctrl+Shift+click asks for elevation or opens the
+// entry as usual.
+//
+// What is ruled out is what Windows cannot elevate at all: a folder (Explorer
+// always runs unelevated), a URL or other URI such as ms-settings: (the handler
+// is the browser or a broker, never the URI itself) and a shell namespace path
+// like ::{CLSID} or shell:RecycleBinFolder. Everything else is tried, a Store
+// app included: some declare elevation support (Windows Terminal), and for a
+// target that has no runas verb after all -- a document -- launch reports it
+// rather than guessing from the extension here.
+func canElevate(n *node) bool {
+	if n.appID != "" {
+		return true
+	}
+	t := n.exec
+	if t == "" || strings.HasPrefix(t, "::") || hasURIScheme(t) {
+		return false
+	}
+	if fi, err := os.Stat(t); err == nil && fi.IsDir() {
+		return false
+	}
+	return true
+}
+
+// hasURIScheme reports whether s starts with a URI scheme ("https:",
+// "ms-settings:", "shell:"). A scheme is at least two characters, which is what
+// tells it apart from a drive letter ("C:").
+func hasURIScheme(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case i > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'):
+		case c == ':':
+			return i >= 2
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // launcherNode adapts a config Launcher to the node launch() consumes. Only the
@@ -125,7 +191,9 @@ func runLaunch(opts options) int {
 		n.action()
 		return 0
 	}
-	if err := launch(n); err != nil {
+	// asAdmin stays false: Ctrl+Shift+click on a pinned launcher is handled by
+	// Explorer, which starts this shim elevated, and the target inherits that.
+	if err := launch(n, 0, false); err != nil {
 		logf("launch %q: %v", opts.launch, err)
 		return 1
 	}

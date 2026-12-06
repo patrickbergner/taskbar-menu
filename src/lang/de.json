@@ -20,6 +20,7 @@
     "notifyReloadedWarningsFormat": "%s neu geladen (%d Warnung(en))",
     "notifyReloadedFormat": "%s neu geladen",
     "notifyPowerFailedFormat": "%s war nicht möglich\n%s",
+    "launchCannotElevate": "kann nicht als Administrator ausgeführt werden",
 
     "tooltipFormat": "%s — %s",
     "tooltipErrorFormat": "%s — %s — Konfigurationsfehler",
