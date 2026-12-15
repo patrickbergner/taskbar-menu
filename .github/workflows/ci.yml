@@ -12,7 +12,14 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # Each architecture on a runner of its own: the tests call Windows directly, and the two pass arguments differently.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-latest, arch: amd64 }
+          - { runner: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
 
     steps:
       - uses: actions/checkout@v7
@@ -31,6 +38,17 @@ jobs:
       - name: Build
         shell: cmd
         run: .\build.cmd
+
+      # The executable that is released, rather than the test binary,
+      # with the icon and version SetIcon wrote into it.
+      - name: Start the executable
+        shell: pwsh
+        run: |
+          $expected = "TaskbarMenu $((Get-Content VERSION -Raw).Trim())"
+          $reported = .\TaskbarMenu-${{ matrix.arch }}.exe --version | Out-String
+          if ($reported.Trim() -ne $expected) {
+            throw "The executable reports '$($reported.Trim())', expected '$expected'"
+          }
 
       # Packaging is where a rename silently breaks a release, so it runs on
       # every push rather than being exercised for the first time on a tag.

@@ -496,7 +496,7 @@ config.example.json       one of every supported feature; template for your conf
 config.schema.json        JSON Schema for editor support
 LICENSES-third-party.txt  license texts of what is compiled into the exe, generated
 .github/workflows/
-  ci.yml                  vet, test and build on every push and pull request
+  ci.yml                  vet, test and build on every push and pull request, on x64 and ARM
   release.yml             on a v* tag: build, package, publish to Releases
 dist/
   package.cmd             packs the exes into the release archives
