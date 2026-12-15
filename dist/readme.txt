@@ -24,6 +24,8 @@ CONTENTS OF THIS PACKAGE
   config.schema.json    JSON Schema, for editor completion and validation
   readme.txt            this file
   LICENSE               license file
+  LICENSES-third-party.txt
+                        the license of Go, which the exe is built with
 
 
 GETTING STARTED
@@ -570,4 +572,5 @@ Screenshots, the full README and the source:
 LICENSE
 ------------------------------------------------------------------------------
 
-MIT. See the LICENSE file in this folder.
+MIT. See the LICENSE file in this folder. The license of Go, whose runtime and
+standard library are part of the exe, is in LICENSES-third-party.txt.

@@ -1,4 +1,7 @@
-/bin/
-/dist/
+# Built binaries
 *.exe
 *.syso
+
+# Release packages. dist/package.cmd and dist/readme.txt are sources and stay.
+/dist/TaskbarMenu-*
+/dist/SHA256SUMS.txt

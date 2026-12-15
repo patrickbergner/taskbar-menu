@@ -3,7 +3,5 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 
-# readme.txt is shipped inside the release archives and opened straight from the
-# ZIP, usually in Notepad. Pin it to CRLF so it does not depend on whatever
-# core.autocrlf the checkout (local or CI runner) happens to use.
-src/dist/readme.txt text eol=crlf
+# dist/package.cmd gives the copy in the release archives its CRLF line ends.
+dist/readme.txt text eol=lf

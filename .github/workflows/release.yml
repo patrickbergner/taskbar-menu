@@ -47,53 +47,19 @@ jobs:
         shell: cmd
         run: .\build.cmd
 
+      # One zip per architecture holding "Taskbar Menu/" with the exe under its
+      # plain name, the sample configuration, the readme and the licenses;
+      # package.cmd checks each archive's contents and writes dist/SHA256SUMS.txt.
       - name: Package
-        shell: pwsh
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          # build.cmd emits uppercase arch suffixes, the ZIP names use lowercase.
-          $targets = @(
-            @{ Bin = 'AMD64'; Tag = 'amd64' }
-            @{ Bin = 'ARM64'; Tag = 'arm64' }
-          )
-          foreach ($t in $targets) {
-            # Per-arch staging dir, so the two "Taskbar Menu" folders cannot collide.
-            $stage = "dist\$($t.Tag)\Taskbar Menu"
-            New-Item -ItemType Directory -Force -Path $stage | Out-Null
-
-            # The arch suffix exists only to keep the two builds apart in bin\.
-            Copy-Item "bin\TaskbarMenu-$($t.Bin).exe" (Join-Path $stage 'TaskbarMenu.exe')
-            Copy-Item 'config.example.json', 'config.schema.json', 'LICENSE', 'src\dist\readme.txt' -Destination $stage
-
-            # -Path is the directory itself, not its contents, so the archive holds a
-            # single "Taskbar Menu" folder at its root.
-            $zip = "dist\TaskbarMenu-$env:VERSION-$($t.Tag).zip"
-            Compress-Archive -Path $stage -DestinationPath $zip -Force
-            Write-Host "Packaged $zip"
-
-            # Assert the layout rather than trust it. Also pins the separator: the
-            # ZIP spec mandates '/', and .NET Framework's writer used '\'. pwsh 7
-            # is on .NET 8+ and should not, but this is what proves it.
-            $expected = @(
-              'Taskbar Menu/TaskbarMenu.exe'
-              'Taskbar Menu/config.example.json'
-              'Taskbar Menu/config.schema.json'
-              'Taskbar Menu/LICENSE'
-              'Taskbar Menu/readme.txt'
-            )
-            $archive = [IO.Compression.ZipFile]::OpenRead((Get-Item $zip).FullName)
-            try { $actual = @($archive.Entries | ForEach-Object FullName) }
-            finally { $archive.Dispose() }
-            if (Compare-Object $expected $actual) {
-              throw "Unexpected layout in $($zip):`n  $($actual -join "`n  ")"
-            }
-          }
+        shell: cmd
+        run: .\dist\package.cmd
 
       - uses: actions/upload-artifact@v7
         with:
           name: TaskbarMenu-${{ steps.version.outputs.version }}
-          path: dist/*.zip
+          path: |
+            dist/TaskbarMenu-*.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           compression-level: 0 # the payload is already-compressed ZIPs
 
@@ -108,4 +74,4 @@ jobs:
           if ($zips.Count -ne 2) {
             throw "Expected 2 archives in dist\, found $($zips.Count)"
           }
-          gh release create $env:GITHUB_REF_NAME @zips --title "TaskbarMenu $env:VERSION" --generate-notes
+          gh release create $env:GITHUB_REF_NAME @zips dist\SHA256SUMS.txt --title "TaskbarMenu $env:VERSION" --generate-notes

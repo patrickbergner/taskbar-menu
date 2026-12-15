@@ -31,3 +31,10 @@ jobs:
       - name: Build
         shell: cmd
         run: .\build.cmd
+
+      # Packaging is where a rename silently breaks a release, so it runs on
+      # every push rather than being exercised for the first time on a tag.
+      # package.cmd asserts its own archive layouts.
+      - name: Package
+        shell: cmd
+        run: .\dist\package.cmd

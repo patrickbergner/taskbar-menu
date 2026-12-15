@@ -494,9 +494,13 @@ build.cmd                 build + icon/version stamp
 VERSION                   release version, single source of truth for build.cmd and CI
 config.example.json       one of every supported feature; template for your config.json
 config.schema.json        JSON Schema for editor support
+LICENSES-third-party.txt  license texts of what is compiled into the exe, generated
 .github/workflows/
   ci.yml                  vet, test and build on every push and pull request
   release.yml             on a v* tag: build, package, publish to Releases
+dist/
+  package.cmd             packs the exes into the release archives
+  readme.txt              plain-text readme, shipped inside them
 app-icon/
   icon.svg                vector source for the icon
   icon.ico                the exe's own icon, generated from icon.svg
@@ -524,8 +528,8 @@ src/
   shortcut.go             pinnable .lnk generation with a stable AppUserModelID
   tray.go                 notification icon
   seticon/                post-build icon injection, builds as SetIcon.exe
-  dist/
-    readme.txt            plain-text readme, shipped inside the release archives
+  licenses/               writes LICENSES-third-party.txt
+  package/                writes the release archives, run by dist\package.cmd
 ```
 
 ### Building from source
@@ -534,9 +538,11 @@ Requires only the Go toolchain (tested with 1.26.5).
 
 ```
 build.cmd
+dist\package.cmd
 ```
 
-Produces `bin\TaskbarMenu-AMD64.exe`, `bin\TaskbarMenu-ARM64.exe` and `bin\SetIcon.exe`.
+`build.cmd` produces `TaskbarMenu-amd64.exe`, `TaskbarMenu-arm64.exe` and `SetIcon.exe` next to itself.
+`dist\package.cmd` packs the first two into the release archives in `dist\`, with their checksums in `SHA256SUMS.txt`.
 
 ```
 go test ./src/...     # unit tests
@@ -546,6 +552,9 @@ go vet ./src/...
 `SetIcon` is a small helper in [src/seticon/](src/seticon/) that stamps `app-icon\icon.ico` and a
 VERSIONINFO resource into the finished exe with `UpdateResource`. The Go toolchain has no resource
 compiler, so this approach is used.
+
+[src/licenses/](src/licenses/) writes [LICENSES-third-party.txt](LICENSES-third-party.txt), the license texts of
+what is compiled into the exe. `build.cmd` runs it; commit the file when it changes.
 
 `icon.ico` itself is generated from [app-icon/icon.svg](app-icon/icon.svg), the vector
 source for the icon. To change the design, edit the SVG and regenerate:
