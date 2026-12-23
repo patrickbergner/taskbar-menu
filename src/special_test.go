@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -336,6 +337,46 @@ func TestSchemaSpecialEnumMatchesCatalog(t *testing.T) {
 	for id := range got {
 		if !want[id] {
 			t.Errorf("schema enum has %q, which is neither a catalog id nor an alias", id)
+		}
+	}
+}
+
+// The same goes for the keys: one the schema lacks is underlined by an editor
+// although it works, and one only the schema has does nothing.
+func TestSchemaKeysMatchConfig(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "config.schema.json"))
+	if err != nil {
+		t.Skipf("schema not readable: %v", err)
+	}
+	type object struct {
+		Properties map[string]any `json:"properties"`
+	}
+	var doc struct {
+		object
+		Definitions struct{ Item, Launcher object }
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("schema is not valid JSON: %v", err)
+	}
+	delete(doc.Properties, "$schema")
+	for _, c := range []struct {
+		name   string
+		schema map[string]any
+		typ    reflect.Type
+	}{
+		{"config", doc.Properties, reflect.TypeFor[Config]()},
+		{"item", doc.Definitions.Item.Properties, reflect.TypeFor[Item]()},
+		{"launcher", doc.Definitions.Launcher.Properties, reflect.TypeFor[Launcher]()},
+	} {
+		known := jsonFields(c.typ)
+		for key := range c.schema {
+			if _, ok := known[strings.ToLower(key)]; !ok {
+				t.Errorf("%s: the schema has %q, which the program ignores", c.name, key)
+			}
+			delete(known, strings.ToLower(key))
+		}
+		for key := range known {
+			t.Errorf("%s: %q is missing from the schema", c.name, key)
 		}
 	}
 }

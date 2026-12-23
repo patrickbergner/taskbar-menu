@@ -16,6 +16,7 @@
     "more": "Mehr…",
 
     "notifyLaunchFailedFormat": "%s konnte nicht gestartet werden\n%s",
+    "notifyOpenFailedFormat": "%s konnte nicht geöffnet werden\n%s",
     "notifyConfigErrorFormat": "Konfigurationsfehler: %s",
     "notifyReloadedWarningsFormat": "%s neu geladen (%d Warnung(en))",
     "notifyReloadedFormat": "%s neu geladen",
@@ -84,7 +85,7 @@
         "bluetoothDevices": "Bluetooth und Geräte",
         "networkSettings": "Netzwerk und Internet",
         "defaultApps": "Standard-Apps",
-        "powerSettings": "Netzbetrieb und Sleep",
+        "powerSettings": "Netzbetrieb und Energiesparen",
         "storage": "Speicher",
         "about": "Info zu diesem PC",
         "printers": "Drucker und Scanner",

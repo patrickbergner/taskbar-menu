@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // Config is the on-disk config.json.
@@ -26,8 +29,8 @@ type Config struct {
 	// build-once-and-cache fast path untouched.
 	HasDynamic bool `json:"-"`
 
-	// Warnings collected while normalising: bad enum values, items that carry
-	// neither exec nor children, unknown types. Surfaced in the tray tooltip
+	// Warnings collected while loading: unknown keys and types, bad enum values,
+	// items that carry neither exec nor children. Surfaced in the tray tooltip
 	// rather than blocking the menu.
 	Warnings []string `json:"-"`
 }
@@ -50,6 +53,10 @@ type Launcher struct {
 	Elevated bool     `json:"elevated"`
 	Show     string   `json:"show"`    // normal | minimized | maximized | hidden
 	Confirm  *bool    `json:"confirm"` // power actions only; see Item.Confirm
+
+	// index is the entry's place in the file. Warnings name it, and an entry
+	// skipped before this one must not shift it.
+	index int
 }
 
 // Item is one menu entry. An entry with Items is a submenu and ignores Exec.
@@ -113,11 +120,17 @@ func (s stamp) equal(o stamp) bool {
 	return s.ok == o.ok && s.size == o.size && s.mod.Equal(o.mod)
 }
 
+// The icon edge length in logical pixels.
+const (
+	defaultIconSize = 16
+	maxIconSize     = 64
+)
+
 func defaultConfig() *Config {
 	t := true
 	return &Config{
 		TrayIcon: &t,
-		IconSize: 16,
+		IconSize: defaultIconSize,
 		Theme:    "auto",
 		Anchor:   "taskbar",
 		Language: "auto",
@@ -125,8 +138,8 @@ func defaultConfig() *Config {
 }
 
 // LoadConfig reads and normalises config.json. A parse error is returned to the
-// caller, which renders it as a single clickable menu item rather than failing
-// silently -- with hot reload that makes fixing the file self-correcting.
+// caller, which shows it in the menu rather than failing silently -- with hot
+// reload that makes fixing the file self-correcting.
 //
 // It does not touch the active language: a special without a label of its own
 // is named from whatever ui holds at the time. Callers that show those labels
@@ -149,24 +162,28 @@ func decodeConfig(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw = decodeBOM(raw)
+	raw = decodeText(raw)
 
 	cfg := defaultConfig()
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	if err := dec.Decode(cfg); err != nil {
+	// Not a json.Decoder, which stops after the first value: with one closing
+	// brace too many, everything below it would be ignored without a word.
+	if err := json.Unmarshal(raw, cfg); err != nil {
 		return nil, fmt.Errorf("%s: %w", jsonErrorPosition(raw, err), err)
 	}
+	cfg.warnUnknownKeys(raw)
 	return cfg, nil
 }
 
-// decodeBOM normalises whatever a Windows text editor produced into plain
-// UTF-8.
+// decodeText turns whatever a Windows text editor produced into plain UTF-8.
 //
-// This is not hypothetical tidiness: Notepad and PowerShell's Set-Content both
-// write a UTF-8 BOM by default, and encoding/json rejects one with
-// "invalid character 'ï' looking for beginning of value" -- a message that
-// gives no hint that the file is fine and the encoding is not.
-func decodeBOM(raw []byte) []byte {
+// This is not hypothetical tidiness. Some editors start a file with a BOM, and
+// encoding/json rejects one with "invalid character 'ï' looking for beginning
+// of value" -- a message that gives no hint that the file is fine and the
+// encoding is not. Others, Windows PowerShell's Set-Content among them, write
+// the ANSI code page, which is recognized by not being valid UTF-8. Read as
+// UTF-8 anyway, every umlaut would become U+FFFD, and --config-format would
+// write that back to the file.
+func decodeText(raw []byte) []byte {
 	switch {
 	case len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF:
 		return raw[3:]
@@ -174,6 +191,8 @@ func decodeBOM(raw []byte) []byte {
 		return utf16ToUTF8(raw[2:], binary.LittleEndian)
 	case len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF:
 		return utf16ToUTF8(raw[2:], binary.BigEndian)
+	case !utf8.Valid(raw):
+		return ansiToUTF8(raw)
 	}
 	return raw
 }
@@ -188,20 +207,28 @@ func utf16ToUTF8(b []byte, order binary.ByteOrder) []byte {
 
 // jsonErrorPosition turns a byte offset into a line:col prefix, since the raw
 // offset in encoding/json's message is useless when staring at a text editor.
+//
+// The offset is the number of bytes read when the error was noticed, so the
+// last of them is the one to point at: the offending character, or the end of a
+// value of the wrong type. Only when the file ends too early is there no such
+// byte, and the position is the end itself.
 func jsonErrorPosition(raw []byte, err error) string {
 	var offset int64 = -1
 	switch e := err.(type) {
 	case *json.SyntaxError:
-		offset = e.Offset
+		offset = e.Offset - 1
+		if e.Error() == "unexpected end of JSON input" {
+			offset = e.Offset
+		}
 	case *json.UnmarshalTypeError:
-		offset = e.Offset
+		offset = e.Offset - 1
 	}
 	if offset < 0 || offset > int64(len(raw)) {
 		return "config"
 	}
 	line, col := 1, 1
-	for _, b := range raw[:offset] {
-		if b == '\n' {
+	for _, r := range string(raw[:offset]) { // characters, which is what editors count
+		if r == '\n' {
 			line++
 			col = 1
 		} else {
@@ -211,12 +238,78 @@ func jsonErrorPosition(raw []byte, err error) string {
 	return fmt.Sprintf("line %d col %d", line, col)
 }
 
-func (c *Config) normalize() {
-	if c.IconSize <= 0 {
-		c.IconSize = 16
+// warnUnknownKeys reports the keys encoding/json drops without a word because
+// no field has their name. Without it a misspelled "elevatd" passes
+// --config-check and simply does nothing. It stays a warning, so that a config
+// written for a later build still opens.
+func (c *Config) warnUnknownKeys(raw []byte) {
+	root, err := decodeOrdered(json.NewDecoder(bytes.NewReader(raw)))
+	if err != nil {
+		return // not reached: the same bytes have just been decoded
 	}
-	if c.IconSize > 64 {
-		c.IconSize = 64
+	c.checkKeys(root, reflect.TypeFor[Config](), "")
+}
+
+func (c *Config) checkKeys(v any, t reflect.Type, where string) {
+	obj, ok := v.(*orderedObject)
+	if !ok {
+		return
+	}
+	prefix := ""
+	if where != "" {
+		prefix = where + ": "
+	}
+	fields := jsonFields(t)
+	for i, key := range obj.keys {
+		name := strings.ToLower(key) // encoding/json ignores case, too
+		field, known := fields[name]
+		if !known {
+			if !isCommentKey(key) {
+				c.warn("%sunknown key %q, ignored", prefix, key)
+			}
+			continue
+		}
+		list, isList := obj.vals[i].([]any)
+		if !isList || field.Kind() != reflect.Slice || field.Elem().Kind() != reflect.Struct {
+			continue
+		}
+		// Named as in the other warnings: "[0].items[1]", "launchers[0]".
+		path := strings.TrimPrefix(where+"."+name, ".")
+		if path == "items" {
+			path = ""
+		}
+		for j, e := range list {
+			c.checkKeys(e, field.Elem(), fmt.Sprintf("%s[%d]", path, j))
+		}
+	}
+}
+
+// jsonFields maps the lowercased JSON names of a struct to its fields' types.
+func jsonFields(t reflect.Type) map[string]reflect.Type {
+	m := make(map[string]reflect.Type, t.NumField())
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if name := f.Tag.Get("json"); name != "" && name != "-" {
+			m[strings.ToLower(name)] = f.Type
+		}
+	}
+	return m
+}
+
+// isCommentKey reports whether a key is nobody's typo: "$schema", and the
+// "_comment" and "//" keys people use because JSON has no comments.
+func isCommentKey(key string) bool {
+	return strings.HasPrefix(key, "$") || strings.HasPrefix(key, "_") || strings.HasPrefix(key, "//")
+}
+
+func (c *Config) normalize() {
+	if c.IconSize < 1 || c.IconSize > maxIconSize {
+		size := int32(maxIconSize)
+		if c.IconSize < 1 {
+			size = defaultIconSize
+		}
+		c.warn("iconSize: %d is not between 1 and %d, using %d", c.IconSize, maxIconSize, size)
+		c.IconSize = size
 	}
 	c.Theme = normEnum(c, "theme", c.Theme, "auto", "auto", "dark", "light")
 	c.Anchor = normEnum(c, "anchor", c.Anchor, "taskbar", "taskbar", "cursor")
@@ -240,6 +333,7 @@ func (c *Config) normLaunchers() {
 	out := make([]Launcher, 0, len(c.Launchers))
 	for i := range c.Launchers {
 		l := c.Launchers[i]
+		l.index = i
 		where := fmt.Sprintf("launchers[%d]", i)
 
 		l.Id = strings.TrimSpace(l.Id)
@@ -318,6 +412,14 @@ func (c *Config) normLaunchers() {
 			continue
 		}
 
+		// A surviving Special is always a power action here.
+		if l.Confirm != nil && l.Special == "" {
+			c.warn("%s (%q): confirm only applies to a power action", where, l.Id)
+		}
+		if l.Elevated && l.Special == "" && !canElevate(&node{exec: l.Exec, appID: l.AppID}) {
+			c.warn("%s (%q): elevated does not apply to a folder or a URL", where, l.Id)
+		}
+
 		switch strings.ToLower(l.Show) {
 		case "", "normal":
 			l.Show = "normal"
@@ -344,8 +446,8 @@ func (c *Config) normLaunchers() {
 func (c *Config) warnLauncherCollisions() {
 	byAUMID := map[string]string{}
 	byFile := map[string]string{}
-	for i, l := range c.Launchers {
-		where := fmt.Sprintf("launchers[%d] (%q)", i, l.Id)
+	for _, l := range c.Launchers {
+		where := fmt.Sprintf("launchers[%d] (%q)", l.index, l.Id)
 		if first, ok := byAUMID[aumid(l.Id)]; ok {
 			if first == l.Id {
 				c.warn("%s: duplicate id; --launch only ever finds the first", where)
@@ -500,31 +602,45 @@ func (c *Config) normItems(items []Item, path string) []Item {
 		}
 		if it.Folder != "" {
 			if it.Label == "" {
-				it.Label = filepath.Base(strings.TrimRight(it.Folder, `\/`))
+				it.Label = folderLabel(it.Folder)
+			}
+			if it.Exec != "" || it.AppID != "" {
+				c.warn("%s (%q): both folder and exec/appId given, using folder", where, it.Label)
+				it.Exec, it.AppID = "", ""
 			}
 			c.HasDynamic = true
 		}
 
 		// This file warns about every key that will be ignored, so these have to
 		// as well -- and the test is what the key actually applies to, not
-		// merely that some special is present. depth and limit belong to a
-		// directory listing, confirm to a power action; asking for either on the
-		// wrong kind of entry is a silent no-op otherwise.
+		// merely that some special is present. depth and sort belong to a
+		// directory listing, limit to any listing, confirm to a power action;
+		// asking for one on the wrong kind of entry is a silent no-op otherwise.
 		//
 		// The values themselves are deliberately left unclamped here: the clamp
 		// lives in dynSourceFor, which is the only thing that reads them, and
 		// having it in one place means a changed default cannot disagree with
 		// itself. A plain exec entry keeps depth 0 rather than a meaningless 1.
-		if it.Depth != 0 || it.Limit != 0 || it.Sort != "" {
-			if !it.listsADirectory() {
-				c.warn("%s (%q): depth/limit/sort only apply to a folder submenu", where, it.Label)
-			}
-			if it.Depth > maxDepth {
-				c.warn("%s (%q): depth %d exceeds the maximum of %d", where, it.Label, it.Depth, maxDepth)
-			}
-			if it.Limit > maxLimit {
-				c.warn("%s (%q): limit %d exceeds the maximum of %d", where, it.Label, it.Limit, maxLimit)
-			}
+		if it.Depth != 0 && !it.listsADirectory() {
+			c.warn("%s (%q): depth only applies to a folder submenu", where, it.Label)
+		}
+		if it.Sort != "" && !it.listsADirectory() {
+			c.warn("%s (%q): sort only applies to a folder submenu", where, it.Label)
+		}
+		if it.Limit != 0 && !it.takesLimit() {
+			c.warn("%s (%q): limit only applies to a submenu that lists a folder, the apps, the drives or the Control Panel", where, it.Label)
+		}
+		if it.Depth < 0 {
+			c.warn("%s (%q): depth %d is below the minimum of 1, using %d", where, it.Label, it.Depth, defaultDepth)
+		}
+		if it.Depth > maxDepth {
+			c.warn("%s (%q): depth %d exceeds the maximum of %d", where, it.Label, it.Depth, maxDepth)
+		}
+		if it.Limit < 0 {
+			c.warn("%s (%q): limit %d is below the minimum of 1, using %d", where, it.Label, it.Limit, defaultLimit)
+		}
+		if it.Limit > maxLimit {
+			c.warn("%s (%q): limit %d exceeds the maximum of %d", where, it.Label, it.Limit, maxLimit)
 		}
 
 		switch strings.ToLower(it.Sort) {
@@ -562,8 +678,12 @@ func (c *Config) normItems(items []Item, path string) []Item {
 		// below a submenu do not inherit it: Ctrl+Shift+click is the way to
 		// elevate one of those on the spot. A surviving Special is always one
 		// of these two kinds, since a kindExec special has been desugared.
-		if it.Elevated && (len(it.Items) > 0 || it.Folder != "" || it.Special != "") {
-			c.warn("%s (%q): elevated only applies to an entry that launches something", where, it.Label)
+		if it.Elevated {
+			if len(it.Items) > 0 || it.Folder != "" || it.Special != "" {
+				c.warn("%s (%q): elevated only applies to an entry that launches something", where, it.Label)
+			} else if (it.Exec != "" || it.AppID != "") && !canElevate(&node{exec: it.Exec, appID: it.AppID}) {
+				c.warn("%s (%q): elevated does not apply to a folder or a URL", where, it.Label)
+			}
 		}
 
 		if it.OpenAll && len(it.Items) == 0 {
@@ -576,6 +696,10 @@ func (c *Config) normItems(items []Item, path string) []Item {
 		}
 
 		if len(it.Items) > 0 {
+			if it.Exec != "" || it.AppID != "" {
+				c.warn("%s (%q): items given with exec/appId, ignoring exec/appId", where, it.Label)
+				it.Exec, it.AppID = "", ""
+			}
 			it.Items = c.normItems(it.Items, where+".items")
 			if len(it.Items) == 0 {
 				c.warn("%s (%q): submenu has no usable entries, skipped", where, it.Label)
@@ -624,10 +748,25 @@ func (l Launcher) showCmd() int32 { return showCmdOf(l.Show) }
 func (it Item) confirms() bool    { return it.Confirm != nil && *it.Confirm }
 func (l Launcher) confirms() bool { return l.Confirm != nil && *l.Confirm }
 
-// isPowerAction and listsADirectory answer "does this key apply here", which is
-// what the ignored-key warnings need. Both are asked during normalisation, at
-// which point a kindExec special has already been desugared away and a
-// surviving Special names either an action or a submenu.
+// folderLabel names a folder entry that has no label: after the folder, or for a
+// drive or a network share, which has no name in its path, C:\ or \\server\share.
+func folderLabel(path string) string {
+	path = filepath.Clean(path)
+	vol, name := filepath.VolumeName(path), filepath.Base(path)
+	switch {
+	case vol == "" || name != `\` && name != ".":
+		return name
+	case strings.HasPrefix(vol, `\\`):
+		return vol
+	default:
+		return vol + `\`
+	}
+}
+
+// isPowerAction, listsADirectory and takesLimit answer "does this key apply
+// here", which is what the ignored-key warnings need. They are asked during
+// normalisation, at which point a kindExec special has already been desugared
+// away and a surviving Special names either an action or a submenu.
 func (it Item) isPowerAction() bool {
 	_, ok := powerOpFor(it.Special)
 	return ok
@@ -639,6 +778,16 @@ func (it Item) listsADirectory() bool {
 	}
 	e, ok := lookupSpecial(it.Special)
 	return ok && e.kind == kindDyn && e.dynKind == dynFolder
+}
+
+// takesLimit is true for every submenu cut off at limit: a folder, but also the
+// shell's lists, such as the installed apps. The settings pages are a fixed set.
+func (it Item) takesLimit() bool {
+	if it.Folder != "" {
+		return true
+	}
+	e, ok := lookupSpecial(it.Special)
+	return ok && e.kind == kindDyn && e.dynKind != dynSettings
 }
 
 func showCmdOf(show string) int32 {
@@ -655,7 +804,9 @@ func showCmdOf(show string) int32 {
 }
 
 // expandEnv expands Windows-style %VAR% references. Unset variables are left
-// verbatim so a typo is visible in the menu instead of silently vanishing.
+// verbatim so a typo is visible in the menu instead of silently vanishing. A
+// percent sign that starts no variable is an ordinary character, and the next
+// one may start one: "50% of %VAR%", or a URL with a %20 in front of it.
 func expandEnv(s string) string {
 	if !strings.Contains(s, "%") {
 		return s
@@ -680,10 +831,11 @@ func expandEnv(s string) string {
 		}
 		if v, ok := os.LookupEnv(name); ok {
 			b.WriteString(v)
+			i += end + 2
 		} else {
-			b.WriteString(s[i : i+end+2])
+			b.WriteByte('%')
+			i++
 		}
-		i += end + 2
 	}
 	return b.String()
 }

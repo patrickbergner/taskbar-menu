@@ -3,6 +3,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -131,6 +132,62 @@ func TestShortcutChainsAreCollapsedByTheShell(t *testing.T) {
 	}
 	if file, _ := resolveIconSource(a, ""); !samePath(file, target) {
 		t.Errorf("resolveIconSource(%q) = %q, want %q", a, file, target)
+	}
+}
+
+// linkDescription reads a shortcut's description, which Explorer shows as its
+// tooltip.
+func linkDescription(t *testing.T, path string) string {
+	t.Helper()
+	link := coCreateInstance(&clsidShellLink, &iidShellLinkW)
+	if link == nil {
+		t.Skip("ShellLink unavailable")
+	}
+	defer release(link)
+	pf := comQI(link, &iidPersistFile)
+	if pf == nil {
+		t.Fatal("IPersistFile unavailable")
+	}
+	defer release(pf)
+	p := utf16Ptr(path)
+	hr := comCall(pf, persistFileLoad, uintptr(unsafe.Pointer(p)), stgmRead)
+	runtime.KeepAlive(p)
+	if hr != 0 {
+		t.Fatalf("loading %s: hr=%#x", path, hr)
+	}
+	const shlGetDescription = 6
+	buf := make([]uint16, 1024)
+	comCall(link, shlGetDescription, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	return utf16ToString(buf)
+}
+
+// --make-launchers from start to end: into a folder given relative to the
+// current one, which IPersistFile refuses, and with the label in the shortcut.
+func TestMakeLaunchers(t *testing.T) {
+	comSetup(t)
+	saved := ui
+	t.Cleanup(func() { ui = saved })
+	t.Chdir(t.TempDir())
+	mustWrite(t, "config.json", `{"launchers":[
+		{"id":"work","label":"Firefox (Work)","exec":"C:\\Windows\\System32\\notepad.exe"},
+		{"id":"plain","exec":"C:\\Windows\\System32\\notepad.exe"}
+	]}`)
+	if code := makeLaunchers(options{cfgPath: "config.json", makeAll: true, out: "Pins"}); code != 0 {
+		t.Fatalf("exit code %d, want 0", code)
+	}
+	for id, want := range map[string]string{"work": "Firefox (Work)", "plain": ""} {
+		path := filepath.Join("Pins", id+".lnk")
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("%s: %v", id, err)
+			continue
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := linkDescription(t, abs); got != want {
+			t.Errorf("%s: description = %q, want %q", id, got, want)
+		}
 	}
 }
 

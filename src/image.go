@@ -16,9 +16,14 @@
 package main
 
 import (
+	"bytes"
+	"encoding/xml"
+	"io"
 	"math"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -111,10 +116,11 @@ const (
 	// ID2D1Factory
 	d2dCreateWicBitmapRenderTarget = 13
 
-	// ID2D1RenderTarget (its 57 methods, indices 0-56, end with these three)
-	d2dClear     = 47
-	d2dBeginDraw = 48
-	d2dEndDraw   = 49
+	// ID2D1RenderTarget, which has 57 methods, indices 0-56
+	d2dSetTransform = 30
+	d2dClear        = 47
+	d2dBeginDraw    = 48
+	d2dEndDraw      = 49
 
 	// ID2D1DeviceContext5. Its two SVG methods sit past every method of
 	// RenderTarget (57) and DeviceContext..4 (35+3+11+2+7), i.e. at index 115.
@@ -131,6 +137,14 @@ const (
 // small enough to travel in a register (D2D1_SIZE_F) is passed as its packed
 // bits; anything larger is passed by pointer, so no floating-point argument ever
 // needs an XMM register, which syscall cannot supply.
+//
+// A pointer among args has to be converted in the call itself, as in
+// comCall(obj, slot, uintptr(unsafe.Pointer(&out))). The directive below then
+// keeps the variable off the goroutine stack. Without it, a stack that has to
+// grow in here is moved to a new place, and Windows writes the result to the old
+// one, which is somebody else's memory by then.
+//
+//go:uintptrescapes
 func comCall(obj unsafe.Pointer, slot int, args ...uintptr) uintptr {
 	// The object's first word points at its vtable, a contiguous array of method
 	// pointers. Reading it as *[…]uintptr indexes by slot without any uintptr
@@ -324,9 +338,13 @@ func renderRaster(path string, size int32) (buf []byte, ok bool) {
 // ---------------------------------------------------------------------------
 
 // renderSVG rasterizes an SVG to size x size through a Direct2D WIC-bitmap
-// render target and returns the size*size*4 premultiplied-BGRA pixels. A square
-// viewport plus the SVG default preserveAspectRatio ("xMidYMid meet")
-// letterboxes a non-square document for us. ok is false on any failure.
+// render target and returns the size*size*4 premultiplied-BGRA pixels. ok is
+// false on any failure.
+//
+// The document is laid out in the size it gives itself and then scaled as a
+// whole. Laid out in the icon's size instead, one with a width and a height of
+// its own, which is what most drawing programs write, would show only its top
+// left corner.
 //
 // amd64 only. CreateSvgDocument takes a D2D1_SIZE_F by value, which packSizeF
 // turns into one integer word -- correct for the x64 convention, where an
@@ -393,7 +411,13 @@ func renderSVG(path string, size int32) (buf []byte, ok bool) {
 	}
 	defer release(stream)
 
-	viewport := packSizeF(float32(size), float32(size))
+	docW, docH := float32(size), float32(size)
+	if raw, err := os.ReadFile(path); err == nil {
+		if w, h, ok := svgSize(decodeText(raw)); ok {
+			docW, docH = float32(w), float32(h)
+		}
+	}
+	viewport := packSizeF(docW, docH)
 	var svg unsafe.Pointer
 	if hr := comCall(dc5, d2dCreateSvgDocument, uintptr(stream), viewport,
 		uintptr(unsafe.Pointer(&svg))); hr != 0 || svg == nil {
@@ -405,6 +429,8 @@ func renderSVG(path string, size int32) (buf []byte, ok bool) {
 	comCall(dc5, d2dBeginDraw)
 	var clear D2D1_COLOR_F // zero: transparent
 	comCall(dc5, d2dClear, uintptr(unsafe.Pointer(&clear)))
+	fit := fitMatrix(docW, docH, float32(size))
+	comCall(dc5, d2dSetTransform, uintptr(unsafe.Pointer(&fit)))
 	comCall(dc5, d2dDrawSvgDocument, uintptr(svg))
 	if hr := comCall(dc5, d2dEndDraw, 0, 0); hr != 0 {
 		logf("image: EndDraw %s hr=%#x", path, hr)
@@ -420,6 +446,79 @@ func renderSVG(path string, size int32) (buf []byte, ok bool) {
 	}
 	runtime.KeepAlive(buf)
 	return buf, true
+}
+
+// svgSize returns the size an SVG document gives itself, in pixels: its width
+// and height, or what the viewBox makes of one that is missing or relative. ok
+// is false for a document that has no size and fills whatever it is drawn into.
+func svgSize(doc []byte) (w, h float64, ok bool) {
+	dec := xml.NewDecoder(bytes.NewReader(doc))
+	dec.Strict = false
+	dec.CharsetReader = func(_ string, in io.Reader) (io.Reader, error) {
+		return in, nil // UTF-8 by now, whatever the XML declaration says
+	}
+	for {
+		tok, err := dec.RawToken()
+		if err != nil {
+			return 0, 0, false
+		}
+		root, isElement := tok.(xml.StartElement)
+		if !isElement {
+			continue // the XML declaration, a DOCTYPE or a comment
+		}
+		var boxW, boxH float64
+		for _, a := range root.Attr {
+			switch a.Name.Local {
+			case "width":
+				w = svgLength(a.Value)
+			case "height":
+				h = svgLength(a.Value)
+			case "viewBox": // x, y, width and height, separated by spaces or commas
+				if f := strings.Fields(strings.ReplaceAll(a.Value, ",", " ")); len(f) == 4 {
+					boxW, boxH = svgLength(f[2]), svgLength(f[3])
+				}
+			}
+		}
+		if w > 0 && h > 0 {
+			return w, h, true
+		}
+		if boxW == 0 || boxH == 0 {
+			return 0, 0, false
+		}
+		switch {
+		case w > 0:
+			return w, w * boxH / boxW, true
+		case h > 0:
+			return h * boxW / boxH, h, true
+		default:
+			return boxW, boxH, true
+		}
+	}
+}
+
+// svgUnits are the absolute units of an SVG length, in pixels.
+var svgUnits = map[string]float64{
+	"": 1, "px": 1, "pt": 96.0 / 72, "pc": 16, "in": 96, "cm": 96 / 2.54, "mm": 96 / 25.4,
+}
+
+// svgLength reads a length in pixels. It is 0 for one that depends on something
+// else, like "100%" or "2em", and for anything that is not a usable length.
+func svgLength(s string) float64 {
+	s = strings.ToLower(strings.TrimSpace(s))
+	number := strings.TrimRight(s, "abcdefghijklmnopqrstuvwxyz%")
+	v, err := strconv.ParseFloat(number, 64)
+	if err != nil || v < 0 || math.IsInf(v, 0) || math.IsNaN(v) {
+		return 0
+	}
+	return v * svgUnits[s[len(number):]] // an unknown unit counts 0
+}
+
+// fitMatrix scales a w x h drawing to the largest that fits a size x size
+// square without distorting it, and centers it there: fitBox, for a drawing
+// that is scaled while it is drawn.
+func fitMatrix(w, h, size float32) D2D1_MATRIX_3X2_F {
+	s := min(size/w, size/h)
+	return D2D1_MATRIX_3X2_F{M11: s, M22: s, Dx: (size - w*s) / 2, Dy: (size - h*s) / 2}
 }
 
 // d2d1CreateFactory creates a single-threaded Direct2D factory.
@@ -498,6 +597,11 @@ type D2D1_RENDER_TARGET_PROPERTIES struct { // 28
 // D2D1_COLOR_F is straight (non-premultiplied) RGBA; all-zero is transparent.
 type D2D1_COLOR_F struct { // 16
 	R, G, B, A float32
+}
+
+// D2D1_MATRIX_3X2_F is an affine transform in row-major order.
+type D2D1_MATRIX_3X2_F struct { // 24
+	M11, M12, M21, M22, Dx, Dy float32
 }
 
 var (

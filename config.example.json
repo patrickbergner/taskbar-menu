@@ -107,13 +107,13 @@
                     "label": "Power",
                     "icon": "C:\\Windows\\System32\\shell32.dll,27",
                     "items": [
-                        { "special": "lock" },
+                        { "special": "lock", "confirm": true },
                         { "special": "signOut" },
                         { "special": "sleep" },
                         { "special": "hibernate" },
                         { "type": "separator" },
                         { "special": "restart" },
-                        { "label": "Force Shutdown", "special": "shutdown", "confirm": false }
+                        { "special": "shutdown" }
                     ]
                 },
                 { "type": "separator" },

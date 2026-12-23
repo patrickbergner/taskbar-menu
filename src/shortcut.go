@@ -54,6 +54,11 @@ func makeLaunchers(opts options) int {
 	if dir == "" {
 		dir = filepath.Join(filepath.Dir(exePath), "Launchers")
 	}
+	// IPersistFile::Save refuses a relative path.
+	if dir, err = filepath.Abs(dir); err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR  %v\n", err)
+		return 1
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR  %v\n", err)
 		return 1
@@ -110,8 +115,8 @@ func makeLaunchers(opts options) int {
 }
 
 // writeShortcut builds one .lnk: target = TaskbarMenu.exe, arguments =
-// --launch <id>, the entry's own icon, and a unique, stable AUMID. Returns the
-// path written.
+// --launch <id>, the label as its description, the entry's own icon, and a
+// unique, stable AUMID. Returns the path written.
 func writeShortcut(exePath, configArg string, l Launcher, dir string) (string, error) {
 	link := coCreateInstance(&clsidShellLink, &iidShellLinkW)
 	if link == nil {
@@ -127,6 +132,9 @@ func writeShortcut(exePath, configArg string, l Launcher, dir string) (string, e
 	}
 	setLinkString(link, shlSetArguments, args)
 
+	if l.Label != "" {
+		setLinkString(link, shlSetDescription, l.Label)
+	}
 	if l.Cwd != "" {
 		setLinkString(link, shlSetWorkingDirectory, l.Cwd)
 	}
@@ -334,6 +342,7 @@ func sanitizeFileName(id string) string {
 const (
 	// IShellLinkW (after the three IUnknown slots).
 	shlGetPath             = 3
+	shlSetDescription      = 7
 	shlSetWorkingDirectory = 9
 	shlSetArguments        = 11
 	shlGetIconLocation     = 16

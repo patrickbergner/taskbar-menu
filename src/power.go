@@ -122,27 +122,32 @@ func realPowerExec(op powerOp) error {
 		return nil
 
 	default:
-		// EWX_FORCEIFHUNG rather than EWX_FORCE: applications still get their
-		// chance to save, but a single hung one cannot wedge the shutdown.
-		flags := uintptr(ewxForceIfHung)
-		switch op {
-		case opSignOut:
-			flags |= ewxLogoff
-		case opRestart:
-			flags |= ewxReboot
-		default:
-			flags |= ewxShutdown
-		}
 		// Logging off needs no privilege; powering the machine down does.
 		if op != opSignOut {
 			if err := enablePrivilege(seShutdownName); err != nil {
 				return err
 			}
 		}
-		if r, _, e := procExitWindowsEx.Call(flags, shtdnReasonPlanned); r == 0 {
+		if r, _, e := procExitWindowsEx.Call(exitWindowsFlags(op), shtdnReasonPlanned); r == 0 {
 			return e
 		}
 		return nil
+	}
+}
+
+// exitWindowsFlags are the ExitWindowsEx flags for signing out, restarting and
+// shutting down.
+//
+// EWX_FORCEIFHUNG rather than EWX_FORCE: applications still get their chance to
+// save, but a single hung one cannot wedge the shutdown.
+func exitWindowsFlags(op powerOp) uintptr {
+	switch op {
+	case opSignOut:
+		return ewxLogoff | ewxForceIfHung
+	case opRestart:
+		return ewxReboot | ewxForceIfHung
+	default:
+		return ewxPowerOff | ewxForceIfHung
 	}
 }
 

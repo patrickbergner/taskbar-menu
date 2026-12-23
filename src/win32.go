@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"unicode/utf16"
 	"unsafe"
 )
 
@@ -49,14 +50,17 @@ var (
 	windowscodecs = sysDLL("windowscodecs.dll")
 	d2d1          = sysDLL("d2d1.dll")
 
-	procCreateMutexW             = kernel32.NewProc("CreateMutexW")
-	procGetModuleHandleW         = kernel32.NewProc("GetModuleHandleW")
-	procAttachConsole            = kernel32.NewProc("AttachConsole")
-	procGetStdHandle             = kernel32.NewProc("GetStdHandle")
-	procSearchPathW              = kernel32.NewProc("SearchPathW")
-	procMulDiv                   = kernel32.NewProc("MulDiv")
-	procGetCurrentThreadID       = kernel32.NewProc("GetCurrentThreadId")
-	procGetUserDefaultLocaleName = kernel32.NewProc("GetUserDefaultLocaleName")
+	procCreateMutexW                = kernel32.NewProc("CreateMutexW")
+	procGetModuleHandleW            = kernel32.NewProc("GetModuleHandleW")
+	procAttachConsole               = kernel32.NewProc("AttachConsole")
+	procGetStdHandle                = kernel32.NewProc("GetStdHandle")
+	procSearchPathW                 = kernel32.NewProc("SearchPathW")
+	procMulDiv                      = kernel32.NewProc("MulDiv")
+	procGetCurrentThreadID          = kernel32.NewProc("GetCurrentThreadId")
+	procGetUserPreferredUILanguages = kernel32.NewProc("GetUserPreferredUILanguages")
+	procGetDriveTypeW               = kernel32.NewProc("GetDriveTypeW")
+	procGetACP                      = kernel32.NewProc("GetACP")
+	procMultiByteToWideChar         = kernel32.NewProc("MultiByteToWideChar")
 
 	procRegisterClassExW              = user32.NewProc("RegisterClassExW")
 	procCreateWindowExW               = user32.NewProc("CreateWindowExW")
@@ -148,6 +152,7 @@ var (
 
 	procAssocQueryStringW     = shlwapi.NewProc("AssocQueryStringW")
 	procSHCreateStreamOnFileW = shlwapi.NewProc("SHCreateStreamOnFileW")
+	procStrCmpLogicalW        = shlwapi.NewProc("StrCmpLogicalW")
 
 	procCoInitializeEx    = ole32.NewProc("CoInitializeEx")
 	procCoCreateInstance  = ole32.NewProc("CoCreateInstance")
@@ -161,6 +166,8 @@ var (
 	procAdjustTokenPrivileges = advapi32.NewProc("AdjustTokenPrivileges")
 	procGetCurrentProcess     = kernel32.NewProc("GetCurrentProcess")
 	procSetSuspendState       = powrprof.NewProc("SetSuspendState")
+
+	procRegGetValueW = advapi32.NewProc("RegGetValueW")
 )
 
 // ---------------------------------------------------------------------------
@@ -338,9 +345,11 @@ const (
 	errorNotAllAssigned   = syscall.Errno(1300)
 	seShutdownName        = "SeShutdownPrivilege"
 
+	// EWX_SHUTDOWN (1) is not here on purpose: it stops at "it is now safe to turn
+	// off your computer", and only EWX_POWEROFF goes on to turn the power off.
 	ewxLogoff      = 0x00000000
-	ewxShutdown    = 0x00000001
 	ewxReboot      = 0x00000002
+	ewxPowerOff    = 0x00000008
 	ewxForceIfHung = 0x00000010
 
 	// SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | FLAG_PLANNED.
@@ -350,6 +359,15 @@ const (
 	attachParentProcess = ^uintptr(0)  // DWORD -1
 	stdOutputHandle     = ^uintptr(10) // DWORD -11
 	invalidHandle       = ^uintptr(0)
+
+	// Languages and code pages.
+	muiLanguageName = 0x8 // language names such as "de-DE" rather than numeric ids
+	cpWindows1252   = 1252
+	cpUTF8          = 65001
+
+	driveRemote = 4 // GetDriveType: a drive letter mapped to a network share
+
+	rrfRTRegSZ = 0x2 // RegGetValue: strings only, with %VAR% already expanded
 )
 
 // ---------------------------------------------------------------------------
@@ -897,21 +915,71 @@ func getClassName(hwnd syscall.Handle) string {
 	return utf16ToString(buf[:n])
 }
 
-// localeNameMaxLength is LOCALE_NAME_MAX_LENGTH from the Windows SDK: the
-// largest buffer GetUserDefaultLocaleName ever needs.
-const localeNameMaxLength = 85
-
-// getUserDefaultLocaleName reads the current user's Windows display language,
-// e.g. "de-DE" -- the same tag Settings > Time & Language > Language shows.
+// getUserDisplayLanguage returns the language Windows itself is shown in, e.g.
+// "de-DE": the "Windows display language" in Settings > Time & language. It is
+// not what GetUserDefaultLocaleName returns. That is the regional format, and an
+// English Windows with German dates and numbers would come out as German.
+//
 // Returns "" on any failure, which the caller treats as "use English".
-func getUserDefaultLocaleName() string {
-	buf := make([]uint16, localeNameMaxLength)
-	n, _, _ := procGetUserDefaultLocaleName.Call(
-		uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-	if n == 0 {
+func getUserDisplayLanguage() string {
+	var count uint32
+	buf := make([]uint16, 1024)
+	n := uint32(len(buf))
+	r, _, _ := procGetUserPreferredUILanguages.Call(muiLanguageName,
+		uintptr(unsafe.Pointer(&count)),
+		uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&n)))
+	if r == 0 || count == 0 {
 		return ""
 	}
-	return utf16ToString(buf)
+	return utf16ToString(buf) // the first of a list; the languages it falls back to follow
+}
+
+// ansiToUTF8 decodes text in the ANSI code page of this Windows, e.g. 1252 in
+// Western Europe. Where Windows is set to use UTF-8 for that as well, there is
+// none to go by and 1252 stands in.
+func ansiToUTF8(b []byte) []byte {
+	if len(b) == 0 {
+		return b
+	}
+	cp, _, _ := procGetACP.Call()
+	if cp == cpUTF8 {
+		cp = cpWindows1252
+	}
+	n, _, _ := procMultiByteToWideChar.Call(cp, 0,
+		uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)), 0, 0)
+	if n == 0 {
+		return b
+	}
+	buf := make([]uint16, n)
+	procMultiByteToWideChar.Call(cp, 0,
+		uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)),
+		uintptr(unsafe.Pointer(&buf[0])), n)
+	return []byte(string(utf16.Decode(buf)))
+}
+
+// compareNames orders two names the way Explorer does, with the function it
+// uses itself: by the rules of the user's language, ignoring case, and with
+// numbers taken by their value, so that "file9" comes before "file10" and "Öl"
+// next to "Ordner" rather than after "Zebra".
+func compareNames(a, b string) int {
+	p, errA := syscall.UTF16PtrFromString(a)
+	q, errB := syscall.UTF16PtrFromString(b)
+	if errA != nil || errB != nil {
+		return strings.Compare(a, b)
+	}
+	r, _, _ := procStrCmpLogicalW.Call(uintptr(unsafe.Pointer(p)), uintptr(unsafe.Pointer(q)))
+	runtime.KeepAlive(p)
+	runtime.KeepAlive(q)
+	return int(int32(r))
+}
+
+// driveType classifies a drive by its root, e.g. "Z:\", without touching the
+// drive.
+func driveType(root string) uint32 {
+	p := utf16Ptr(root)
+	r, _, _ := procGetDriveTypeW.Call(uintptr(unsafe.Pointer(p)))
+	runtime.KeepAlive(p)
+	return uint32(r)
 }
 
 func sendMessage(h syscall.Handle, msg uint32, wp, lp uintptr) uintptr {
@@ -1278,6 +1346,28 @@ func knownFolderPath(id *GUID) string {
 		return ""
 	}
 	return utf16PtrToStringN(p, 32768)
+}
+
+// appPath looks a program such as "firefox.exe" up in the App Paths registry
+// key, first of the user, then of the machine. It returns "" when there is no
+// entry, or one whose program is gone.
+func appPath(name string) string {
+	key := utf16Ptr(`SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\` + name)
+	for _, root := range []uintptr{syscall.HKEY_CURRENT_USER, syscall.HKEY_LOCAL_MACHINE} {
+		buf := make([]uint16, 1024)
+		n := uint32(len(buf) * 2) // in bytes
+		r, _, _ := procRegGetValueW.Call(root, uintptr(unsafe.Pointer(key)), 0, rrfRTRegSZ, 0,
+			uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&n)))
+		runtime.KeepAlive(key)
+		if r != 0 { // ERROR_SUCCESS == 0
+			continue
+		}
+		path := strings.Trim(utf16ToString(buf), `"`)
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	}
+	return ""
 }
 
 // searchPath resolves a bare exe name against PATH.

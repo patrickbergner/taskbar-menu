@@ -7,8 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 // assertComplete sweeps every string field via reflection, so a newly added
@@ -134,9 +136,9 @@ func TestEnglishCatalogTranslationsComplete(t *testing.T) {
 }
 
 func TestResolveLanguageAutoFallsBackToEnglishWhenUnsupported(t *testing.T) {
-	saved := detectUserLocale
-	detectUserLocale = func() string { return "fr-FR" }
-	t.Cleanup(func() { detectUserLocale = saved })
+	saved := detectDisplayLanguage
+	detectDisplayLanguage = func() string { return "fr-FR" }
+	t.Cleanup(func() { detectDisplayLanguage = saved })
 
 	lr := resolveLanguage("auto", t.TempDir())
 	if lr.tag != "en" || lr.unresolved {
@@ -178,8 +180,8 @@ func TestResolveLanguageExternalFilePartiallyOverridesEmbedded(t *testing.T) {
 	if lr.strings.TrayShowMenu != "Menü anzeigen" {
 		t.Errorf("TrayShowMenu = %q, want the untouched embedded German", lr.strings.TrayShowMenu)
 	}
-	if lr.watch != filepath.Join(dir, "lang", "de.json") {
-		t.Errorf("watch = %q", lr.watch)
+	if !watches(lr, filepath.Join(dir, "lang", "de.json")) {
+		t.Errorf("watch = %v", lr.watch)
 	}
 }
 
@@ -241,4 +243,95 @@ func mustWriteLang(t *testing.T, dir, name, body string) {
 		t.Fatal(err)
 	}
 	mustWrite(t, filepath.Join(dir, "lang", name), body)
+}
+
+func watches(lr langResolution, path string) bool {
+	return slices.ContainsFunc(lr.watch, func(w watchedFile) bool { return w.path == path })
+}
+
+// "auto" is the language Windows is shown in. The regional format, which decides
+// about dates and numbers, is often another one: an English Windows with German
+// formats has to give an English menu.
+func TestDisplayLanguageIsTheUILanguage(t *testing.T) {
+	id, _, _ := kernel32.NewProc("GetUserDefaultUILanguage").Call()
+	buf := make([]uint16, 85)
+	kernel32.NewProc("LCIDToLocaleName").Call(id, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0)
+	want := utf16ToString(buf)
+	if want == "" {
+		t.Skipf("no name for UI language %#x", id)
+	}
+	if got := getUserDisplayLanguage(); !strings.EqualFold(got, want) {
+		t.Errorf("getUserDisplayLanguage() = %q, want %q", got, want)
+	}
+}
+
+// Every part of a tag is dropped in turn, not all of them at once.
+func TestResolveLanguageDropsOnePartOfATagAtATime(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteLang(t, dir, "sr-latn.json", `{"trayExit":"Izlaz"}`)
+	if lr := resolveLanguage("sr-Latn-RS", dir); lr.tag != "sr-latn" || lr.unresolved {
+		t.Errorf("got tag=%q unresolved=%v, want sr-latn/false", lr.tag, lr.unresolved)
+	}
+}
+
+// A mistake in the file of a language that is not built in used to be reported
+// as "not found", or not at all with "auto".
+func TestBrokenFileOfANewLanguageIsReported(t *testing.T) {
+	saved, savedUI := detectDisplayLanguage, ui
+	t.Cleanup(func() { detectDisplayLanguage, ui = saved, savedUI })
+	detectDisplayLanguage = func() string { return "fr-FR" }
+
+	dir := t.TempDir()
+	mustWriteLang(t, dir, "fr.json", "{\n  \"trayExit\": \"Quitter\",\n}")
+	for _, setting := range []string{"fr", "auto"} {
+		path := writeConfig(t, `{"language":"`+setting+`","items":[{"label":"A","exec":"a.exe"}]}`)
+		cfg, lr, err := loadConfigLocalized(path, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lr.tag != "en" {
+			t.Errorf("%s: tag = %q, want en", setting, lr.tag)
+		}
+		if len(cfg.Warnings) != 1 || !strings.HasPrefix(cfg.Warnings[0], "language: ignoring lang/fr.json: line 3 col 1: ") {
+			t.Errorf("%s: warnings = %q, want one about lang/fr.json, line 3", setting, cfg.Warnings)
+		}
+	}
+}
+
+// Writing a language file, and fixing one, is picked up by the next show.
+func TestLanguageFileIsPickedUpWithoutAReload(t *testing.T) {
+	saved := ui
+	t.Cleanup(func() { ui = saved })
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	mustWrite(t, cfgPath, `{"language":"fr","items":[{"label":"A","exec":"a.exe"}]}`)
+	a := newTestApp()
+	a.cfgPath, a.exePath = cfgPath, filepath.Join(dir, "TaskbarMenu.exe")
+
+	a.reload(true)
+	for _, step := range []struct{ body, want string }{
+		{`{"trayExit":`, "Exit"}, // just created, and not finished
+		{`{"trayExit":"Quitter"}`, "Quitter"},
+		{`{"trayExit":"Au revoir"}`, "Au revoir"},
+	} {
+		mustWriteLang(t, dir, "fr.json", step.body)
+		a.reload(false)
+		if ui.TrayExit != step.want {
+			t.Errorf("after writing %s: TrayExit = %q, want %q", step.body, ui.TrayExit, step.want)
+		}
+	}
+}
+
+// "Ignoring" a faulty file has to mean all of it, not everything but the value
+// of the wrong type.
+func TestFaultyLanguageFileHasNoEffect(t *testing.T) {
+	dir := t.TempDir()
+	mustWriteLang(t, dir, "de.json", `{"trayExit":"Raus","openAll":5,"specials":{"lock":"Zu"}}`)
+	lr := resolveLanguage("de", dir)
+	if lr.warning == "" {
+		t.Error("no warning about the value of the wrong type")
+	}
+	if want := resolveLanguage("de", ""); !reflect.DeepEqual(lr.strings, want.strings) {
+		t.Errorf("TrayExit = %q, lock = %q; want the built-in German", lr.strings.TrayExit, lr.strings.Specials["lock"])
+	}
 }

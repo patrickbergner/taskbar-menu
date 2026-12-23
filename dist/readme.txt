@@ -58,7 +58,7 @@ A minimal config.json:
     }
 
 The config is read from config.json next to the exe, or from --config
-<path>. config.schema.json ships alongside it, so an editor that honours
+<path>. config.schema.json ships alongside it, so an editor that honors
 $schema gives completion and validation. config.example.json shows one of
 every supported feature.
 
@@ -74,7 +74,8 @@ Top level
               either way.
 
   iconSize    (default 16)
-              Icon edge length at 100 % scaling; scaled per monitor DPI.
+              Icon edge length at 100 % scaling (max 64); scaled per monitor
+              DPI.
 
   theme       (default "auto")
               auto | dark | light. auto follows the system and updates
@@ -85,7 +86,8 @@ Top level
               the exact pointer position.
 
   language    (default "auto")
-              UI language for the tray menu, notifications and dialogs.
+              UI language for the tray menu, notifications, dialogs and the
+              labels of special entries.
               auto detects the Windows display language; an explicit tag
               like "de" forces it, "en" forces English. See LOCALIZATION.
 
@@ -96,8 +98,9 @@ Top level
 Entries
 .......
 
-  label       required, except for a separator and for an entry with
-              special, which brings its own label. Display text.
+  label       required, except for a separator, for an entry with special,
+              which brings its own label, and for one with folder, which is
+              named after the folder. Display text.
   type        default "item". item | separator. Unknown values are skipped
               with a warning, never fatal.
   exec        an .exe, a document, a folder, a URL or a .lnk.
@@ -124,13 +127,15 @@ Entries
   depth       default 5, max 20. How many directory levels a folder
               submenu descends.
   limit       default 200, max 2000. Maximum entries shown per level of a
-              folder submenu.
+              folder submenu, and in the allApps, drives and controlPanel
+              submenus.
   sort        default "nameAsc". Sort order for a folder submenu's entries.
               See FOLDER SUBMENUS.
 
 label, exec, icon, cwd and each args element expand %VAR% environment
 references. An unset variable is left verbatim, so a typo shows up in the
-menu instead of silently vanishing.
+menu instead of silently vanishing. A misspelled key does not go unnoticed
+either: it is ignored with a warning, in the menu and from --config-check.
 
 
 DOCUMENTS, FOLDERS AND URLS
@@ -211,13 +216,13 @@ An entry runs elevated in one of two ways:
 Either way, Windows asks for consent first.
 
 Elevation only means something for a program. A folder, a URL or a Settings
-page opens as usual when Ctrl+Shift-clicked. A document cannot be elevated:
-its file type has no "Run as administrator" verb, so a notification says so,
-rather than the document opening without admin rights.
+page opens as usual either way. A document cannot be elevated: its file type
+has no "Run as administrator" verb, so a notification says so, rather than
+the document opening without admin rights.
 
-elevated belongs to an entry that launches something. On a submenu, a folder
-or a power action it is ignored with a warning, and the entries of a submenu
-do not inherit it.
+elevated belongs to an entry that launches a program. On a submenu, a folder,
+a URL or a power action it is ignored with a warning, and the entries of a
+submenu do not inherit it.
 
 A pinned launcher needs nothing extra: Ctrl+Shift+click on its taskbar
 button and Windows starts it elevated. The UAC prompt then names Taskbar Menu
@@ -247,8 +252,8 @@ codec is installed (the AV1 and HEIF codecs are free Store extensions).
 A non-square image keeps its aspect ratio: it is scaled to fit the icon box
 and centered on transparency rather than squashed square. An image whose
 codec is missing (e.g. an .avif on a machine without the AV1 extension)
-falls back to the generic icon, exactly like a missing .dll. The menu item
-is never dropped.
+falls back to the generic icon, exactly like a missing .dll. So does an .svg
+in the ARM64 version, which cannot draw it. The menu item is never dropped.
 
 Two helpers make the index findable rather than guesswork:
 
@@ -284,18 +289,20 @@ in the menu:
     }
 
 A launcher entry takes the same launch fields as a menu entry (exec / appId
-/ special / args / icon / cwd / elevated / show) plus a required id:
+/ special / args / icon / cwd / elevated / show / confirm) plus a required
+id:
 
   id          required. Stable key. --launch <id> resolves it and the
               generated shortcut's AppUserModelID is built from it. Also
               the .lnk file name.
-  label       display text for the shortcut; also accepted by --launch as
-              a fallback key.
+  label       description of the shortcut, which Explorer shows as its
+              tooltip; also accepted by --launch as a fallback key.
 
 Generate the shortcuts and pin them:
 
     TaskbarMenu.exe --make-launchers          write a .lnk for every
-                                              launcher into .\Launchers
+                                              launcher into Launchers, next
+                                              to the exe
     TaskbarMenu.exe --make-launcher firefox   write just one
     TaskbarMenu.exe --make-launchers --out D:\Pins
 
@@ -310,8 +317,8 @@ SYSTEM TRAY
 
 With trayIcon enabled (the default), the resident instance also shows a
 notification-area icon. A left click opens the same launcher menu at the
-cursor; a right click opens a small maintenance menu with Reload config,
-Edit config... and Exit. The tooltip shows the config's filename, so
+cursor; a right click opens a small maintenance menu with Show menu, Reload
+config, Edit config... and Exit. The tooltip shows the config's filename, so
 multiple instances (each serving a different --config) stay tellable apart.
 
 
@@ -467,9 +474,11 @@ repaint while it is being filled:
   - limit (200 per level): anything beyond it becomes a clickable
     "More..." entry that opens the folder in Explorer, so the overflow is
     a door rather than a dead end.
-  - A half-second deadline and a 2000-node ceiling per submenu opening.
-    This is what stops a folder pointing at a disconnected network share
-    from hanging the menu; you get the truncation entry instead.
+  - Time: a network share gets half a second to answer, and a folder two
+    seconds to be read. After that you get the "More..." entry instead of
+    the contents, so a folder on a disconnected share cannot hang the menu.
+    Neither can the icon of any other entry on that share: it shows a
+    stand-in until the share is back.
 
 
 SHELL SUBMENUS
@@ -484,6 +493,9 @@ come from folder:
     { "special": "controlPanel" }  the classic Control Panel applets
     { "special": "allSettings" }   the modern Settings pages, in eight
                                    groups
+
+limit applies to the first three as well. With more than 200 applications
+installed, raise it to see them all.
 
 Enumerating the app list takes 100-300 ms, and a menu cannot repaint while
 it is being filled, so the result is cached for five minutes. Reload
@@ -550,8 +562,8 @@ COMMAND LINE
 TROUBLESHOOTING
 ------------------------------------------------------------------------------
 
-A config error never produces an empty menu: the parse error, with its line
-and column, becomes a clickable menu item that opens the file. Run
+A config error never produces an empty menu. It shows the parse error then,
+with its line and column, and an item that opens the file. Run
 "TaskbarMenu.exe --config-check" to see the same information on the console.
 
 Edits to config.json are picked up automatically. The file is re-read

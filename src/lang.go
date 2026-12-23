@@ -5,7 +5,9 @@ package main
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,6 +46,7 @@ type StringTable struct {
 	More             string `json:"more"`
 
 	NotifyLaunchFailedFormat     string `json:"notifyLaunchFailedFormat"`     // %s label, %s error
+	NotifyOpenFailedFormat       string `json:"notifyOpenFailedFormat"`       // %s file, %s error
 	NotifyConfigErrorFormat      string `json:"notifyConfigErrorFormat"`      // %s error
 	NotifyReloadedWarningsFormat string `json:"notifyReloadedWarningsFormat"` // %s file, %d count
 	NotifyReloadedFormat         string `json:"notifyReloadedFormat"`         // %s file
@@ -106,24 +109,37 @@ func englishDefaults() StringTable {
 	return s
 }
 
-// detectUserLocale is a seam so a test can supply a locale without depending
-// on the real API or the test host's own language -- the same reasoning as
-// the powerExec seam in power.go.
-var detectUserLocale = func() string { return getUserDefaultLocaleName() }
+// detectDisplayLanguage is a seam so a test can supply a language without
+// depending on the real API or the test host's own language -- the same
+// reasoning as the powerExec seam in power.go.
+var detectDisplayLanguage = func() string { return getUserDisplayLanguage() }
 
 // langResolution is what resolveLanguage decided.
 type langResolution struct {
 	strings    StringTable
-	tag        string // resolved tag; "en" on any fallback
-	watch      string // external file reload() should stamp-check; "" if none in play
-	warning    string // non-fatal problem worth a config warning; "" if none
-	unresolved bool   // an explicit (non-"auto") request could not be honoured at all
+	tag        string        // resolved tag; "en" on any fallback
+	watch      []watchedFile // external files the choice depends on, there or not
+	warning    string        // non-fatal problem worth a config warning; "" if none
+	unresolved bool          // an explicit (non-"auto") request could not be honoured at all
 }
+
+// watchedFile is a file and what it looked like just before it was read, so an
+// edit made in between is noticed as well.
+type watchedFile struct {
+	path  string
+	stamp stamp
+}
+
+func (w watchedFile) changed() bool { return !statStamp(w.path).equal(w.stamp) }
 
 // resolveLanguage decides which language to use and loads it. Always returns
 // a complete, usable StringTable -- any failure (no match, unreadable file,
 // malformed JSON, a failed locale query) degrades to embedded English, so it
 // can never block startup or blank out the menu.
+//
+// Every external file asked for along the way is in watch, including one that
+// does not exist or is broken: writing or fixing it is exactly what should be
+// picked up by the next show.
 //
 // setting is Config.Language ("auto", or an explicit tag); exeDir is the
 // directory external lang/<tag>.json files resolve against (filepath.Dir of
@@ -134,73 +150,99 @@ func resolveLanguage(setting, exeDir string) langResolution {
 	req := strings.ToLower(strings.TrimSpace(setting))
 	explicit := req != "" && req != "auto"
 	if !explicit {
-		req = strings.ToLower(detectUserLocale())
+		req = strings.ToLower(detectDisplayLanguage())
 	}
 
-	if req != "" {
-		if r, ok := tryLangTag(req, exeDir); ok {
+	var r langResolution
+	for tag := req; tag != ""; tag = parentTag(tag) {
+		if r.try(tag, exeDir) {
 			return r
 		}
-		if i := strings.IndexByte(req, '-'); i > 0 { // "de-DE" -> "de"
-			if r, ok := tryLangTag(req[:i], exeDir); ok {
-				return r
-			}
-		}
 	}
-
-	r, _ := tryLangTag("en", exeDir) // always succeeds: lang/en.json is always embedded
+	r.try("en", exeDir) // always succeeds: lang/en.json is always embedded
 	r.unresolved = explicit
 	return r
 }
 
-func tryLangTag(tag, exeDir string) (langResolution, bool) {
-	s, found, badExternal := loadLangTag(tag, exeDir)
-	if !found {
-		return langResolution{}, false
-	}
-	r := langResolution{strings: s, tag: tag, watch: watchPath(exeDir, tag)}
-	if badExternal {
-		r.warning = fmt.Sprintf("language: lang/%s.json exists but is not valid JSON, ignoring it", tag)
-	}
-	return r, true
+// parentTag drops the last part of a language tag: "zh-hans-cn" -> "zh-hans"
+// -> "zh" -> "".
+func parentTag(tag string) string {
+	return tag[:max(strings.LastIndexByte(tag, '-'), 0)]
 }
 
-func watchPath(exeDir, tag string) string {
-	if exeDir == "" {
-		return ""
+// try loads one language and reports whether there is one by that tag.
+func (r *langResolution) try(tag, exeDir string) bool {
+	file := watchedFile{}
+	if exeDir != "" {
+		file.path = filepath.Join(exeDir, "lang", tag+".json")
+		file.stamp = statStamp(file.path)
 	}
-	return filepath.Join(exeDir, "lang", tag+".json")
+	s, found, err := loadLangTag(tag, file.path)
+	if err != nil {
+		if r.warning == "" {
+			r.warning = fmt.Sprintf("language: ignoring lang/%s.json: %v", tag, err)
+		}
+		if isReadError(err) {
+			file.stamp = stamp{} // locked, say: read it again as soon as possible
+		}
+	}
+	if file.path != "" {
+		r.watch = append(r.watch, file)
+	}
+	if found {
+		r.strings, r.tag = s, tag
+	}
+	return found
 }
 
 // loadLangTag layers one language's StringTable: embedded English defaults,
-// then an embedded lang/<tag>.json if the binary ships one, then an external
-// lang/<tag>.json next to the exe if one exists -- each layer only
-// overwriting the keys it actually sets. Mirrors LoadConfig's own
-// defaults-then-decode pattern (config.go:114-141): a struct pre-populated
-// with defaults, decoded onto, so an absent key keeps its prior value.
+// then an embedded lang/<tag>.json if the binary ships one, then the external
+// file at path if there is one -- each layer only overwriting the keys it
+// actually sets. Mirrors decodeConfig's own defaults-then-decode pattern: a
+// struct pre-populated with defaults, decoded onto, so an absent key keeps its
+// prior value.
 //
-// found reports whether at least one layer beyond English applied.
-// badExternal reports an external file that exists but is not valid JSON.
-func loadLangTag(tag, exeDir string) (s StringTable, found, badExternal bool) {
-	s = englishDefaults()
-	name := "lang/" + tag + ".json"
-
-	if raw, err := embeddedLang.ReadFile(name); err == nil {
-		if json.Unmarshal(raw, &s) == nil {
-			found = true
-		}
+// found reports whether at least one layer beyond English applied. err is what
+// is wrong with an external file, which then has no effect at all.
+func loadLangTag(tag, path string) (s StringTable, found bool, err error) {
+	s, found = embeddedLangTable(tag)
+	if path == "" {
+		return s, found, nil
 	}
-	if exeDir == "" {
-		return s, found, false
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return s, found, nil
 	}
-	raw, err := os.ReadFile(filepath.Join(exeDir, "lang", tag+".json"))
 	if err != nil {
-		return s, found, false
+		return s, found, err
 	}
-	if json.Unmarshal(decodeBOM(raw), &s) == nil {
-		return s, true, false
+	raw = decodeText(raw)
+	// Onto a table of its own: a value of the wrong type is only reported after
+	// all the others have been filled in, so s would be left half translated.
+	external, _ := embeddedLangTable(tag)
+	if err := json.Unmarshal(raw, &external); err != nil {
+		return s, found, fmt.Errorf("%s: %w", jsonErrorPosition(raw, err), err)
 	}
-	return s, found, true
+	return external, true, nil
+}
+
+// embeddedLangTable is the table for a tag as the binary ships it. found is
+// false when it ships none, and the table is the English one.
+func embeddedLangTable(tag string) (s StringTable, found bool) {
+	s = englishDefaults()
+	raw, err := embeddedLang.ReadFile("lang/" + tag + ".json")
+	if err != nil {
+		return s, false
+	}
+	found = json.Unmarshal(raw, &s) == nil
+	return s, found
+}
+
+// isReadError reports whether a file could not be read, as opposed to holding
+// something that makes no sense.
+func isReadError(err error) bool {
+	var pathErr *fs.PathError
+	return errors.As(err, &pathErr)
 }
 
 // loadConfigLocalized loads a config with its own language in effect. The
@@ -223,10 +265,10 @@ func loadConfigLocalized(path, exeDir string) (*Config, langResolution, error) {
 	ui = lr.strings
 	cfg.normalize()
 	switch {
+	case lr.warning != "": // says more than "not found" when both are true
+		cfg.warn("%s", lr.warning)
 	case lr.unresolved:
 		cfg.warn("language: %q not found, using English", cfg.Language)
-	case lr.warning != "":
-		cfg.warn("%s", lr.warning)
 	}
 	return cfg, lr, nil
 }

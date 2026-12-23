@@ -3,12 +3,15 @@
 package main
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
 
 // newTestApp is the minimum appState the node builders need: byID must exist
@@ -108,6 +111,61 @@ func TestPlainFolderKeepsFileNames(t *testing.T) {
 	}
 }
 
+// Only a [LocalizedFileNames] section renames files. The desktop.ini in Downloads
+// or Documents has none, and asking about each of three thousand files in there
+// took a second and a half.
+func TestRenamesFiles(t *testing.T) {
+	const section = "[LocalizedFileNames]\r\nfoo.lnk=@shell32.dll,-1\r\n"
+	utf16le := []byte{0xFF, 0xFE}
+	for _, u := range utf16.Encode([]rune(section)) {
+		utf16le = binary.LittleEndian.AppendUint16(utf16le, u)
+	}
+	cases := []struct {
+		name, ini string
+		want      bool
+	}{
+		{"no desktop.ini", "", false},
+		{"names only the folder", "[.ShellClassInfo]\r\nLocalizedResourceName=@shell32.dll,-21798\r\n", false},
+		{"renames files", "[.ShellClassInfo]\r\n" + section, true},
+		{"renames files, in UTF-16", string(utf16le), true},
+	}
+	for _, c := range cases {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, "foo.lnk"), "x")
+		if c.ini != "" {
+			mustWrite(t, filepath.Join(dir, "Desktop.ini"), c.ini)
+		}
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := renamesFiles(dir, ents); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// Looking names up stops with the budget; the entries stay, under the names
+// they have on disk.
+func TestSpentBudgetKeepsNamesOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "foo.lnk"), "x")
+	mustWrite(t, filepath.Join(dir, desktopIni), "[LocalizedFileNames]\r\n"+`foo.lnk=@%SystemRoot%\system32\filemgmt.dll,-2204`+"\r\n")
+	markCustomized(t, dir)
+	defer purgeLocalizedNames()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := labelsOf(collectEntries(dir, ents, newBudget())); len(got) != 1 || got[0] == "foo" {
+		t.Skipf("the shell does not honour desktop.ini here, got %q", got)
+	}
+	purgeLocalizedNames()
+	if got := labelsOf(collectEntries(dir, ents, &walkBudget{nodes: 1, deadline: time.Now().Add(-time.Second)})); !slices.Equal(got, []string{"foo"}) {
+		t.Errorf("got %q, want the name on disk", got)
+	}
+}
+
 // markCustomized applies the attributes the shell requires before it will read
 // a desktop.ini at all.
 func markCustomized(t *testing.T, dir string) {
@@ -146,6 +204,23 @@ func TestSortDirEntriesDirsFirstThenAlpha(t *testing.T) {
 			t.Fatalf("sorted = %v, want %v", got, want)
 		}
 	}
+}
+
+// The order Explorer shows: numbers by their value and accents next to the plain
+// letter, where comparing the characters puts "file10" before "file9" and
+// "École" after "Zebra".
+func TestSortDirEntriesLikeExplorer(t *testing.T) {
+	want := []string{"Eclipse.txt", "École.txt", "Edge.txt", "file9.txt", "file10.txt", "Zebra.txt"}
+	in := make([]dirEntry, 0, len(want))
+	for _, l := range slices.Backward(want) {
+		in = append(in, dirEntry{label: l, path: `C:\` + l})
+	}
+	sortDirEntries(in, sortNameAsc)
+	checkLabels(t, labelsOf(in), want)
+
+	slices.Reverse(want)
+	sortDirEntries(in, sortNameDesc)
+	checkLabels(t, labelsOf(in), want)
 }
 
 // checkLabels is the shared assertion for the sortDirEntries mode tests below:
@@ -432,6 +507,19 @@ func TestExpandEmptyFolderIsMarked(t *testing.T) {
 	}
 }
 
+// The same goes below the "Open" item, which every configured folder has: an
+// empty folder and one that is gone used to show nothing under it.
+func TestExpandMarksAnEmptyFolderBelowItsOpenItem(t *testing.T) {
+	empty := t.TempDir()
+	for name, dir := range map[string]string{"empty": empty, "missing": filepath.Join(empty, "gone")} {
+		a := newTestApp()
+		got := labels(a.expand(dynSourceFor(Item{Folder: dir, Label: "Inbox"})))
+		if want := []string{"Open Inbox", "----", ui.EmptyFolder}; !slices.Equal(got, want) {
+			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
+	}
+}
+
 func TestExpandLeadsWithOpenItem(t *testing.T) {
 	dir := t.TempDir()
 	mustWrite(t, filepath.Join(dir, "a.txt"), "a")
@@ -517,10 +605,12 @@ func TestFolderConfigDefaultsAndFlags(t *testing.T) {
 // this file warns about every other ignored key.
 func TestDepthAndConfirmWarnOnTheWrongKind(t *testing.T) {
 	cases := map[string]string{
-		`{"items":[{"label":"A","exec":"a.exe","depth":3}]}`:         "depth/limit",
-		`{"items":[{"special":"allSettings","depth":3}]}`:            "depth/limit",
-		`{"items":[{"special":"shutdown","limit":50}]}`:              "depth/limit",
-		`{"items":[{"label":"A","exec":"a.exe","sort":"nameDesc"}]}`: "depth/limit",
+		`{"items":[{"label":"A","exec":"a.exe","depth":3}]}`:         "depth only applies",
+		`{"items":[{"special":"allSettings","depth":3}]}`:            "depth only applies",
+		`{"items":[{"special":"allSettings","limit":3}]}`:            "limit only applies",
+		`{"items":[{"special":"shutdown","limit":50}]}`:              "limit only applies",
+		`{"items":[{"label":"A","exec":"a.exe","sort":"nameDesc"}]}`: "sort only applies",
+		`{"items":[{"special":"allApps","sort":"nameDesc"}]}`:        "sort only applies",
 		`{"items":[{"special":"startMenu","confirm":true}]}`:         "confirm",
 	}
 	for body, want := range cases {
@@ -537,6 +627,9 @@ func TestDepthAndConfirmWarnOnTheWrongKind(t *testing.T) {
 	for _, body := range []string{
 		`{"items":[{"special":"startMenu","depth":2}]}`,
 		`{"items":[{"folder":"C:\\X","limit":10}]}`,
+		`{"items":[{"special":"allApps","limit":500}]}`,
+		`{"items":[{"special":"drives","limit":5}]}`,
+		`{"items":[{"special":"controlPanel","limit":10}]}`,
 		`{"items":[{"special":"startMenu","sort":"modifiedDesc"}]}`,
 		`{"items":[{"folder":"C:\\X","sort":"sizeAsc"}]}`,
 		`{"items":[{"special":"shutdown","confirm":false}]}`,
@@ -611,6 +704,27 @@ func TestExpandSettingsBuildsGroupedTree(t *testing.T) {
 	}
 	if total != len(settingsPages) {
 		t.Errorf("tree holds %d pages, want %d", total, len(settingsPages))
+	}
+}
+
+// Drives come in the order of their letters. Their names start with the volume
+// label, which put C: anywhere.
+func TestDrivesAreSortedByLetter(t *testing.T) {
+	const root = "test:drives"
+	defer purgeShellListings()
+	shellListings[root] = shellListingEntry{at: time.Now(), entries: []shellEntry{
+		{display: "Backup (E:)", parsing: `E:\`},
+		{display: "Documents", parsing: `::{A8CDFF1C-4878-43BE-B5FD-F8091C1C60D0}`},
+		{display: "Data (D:)", parsing: `D:`},
+		{display: "Windows (C:)", parsing: `C:\`},
+	}}
+	a := newTestApp()
+	var got []string
+	for _, n := range a.expandShell(&dynSource{kind: dynShell, roots: []string{root}, drivesOnly: true, limit: defaultLimit}, newBudget()) {
+		got = append(got, n.exec)
+	}
+	if want := []string{`C:\`, `D:\`, `E:\`}; !slices.Equal(got, want) {
+		t.Errorf("drives = %q, want %q", got, want)
 	}
 }
 

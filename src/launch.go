@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -45,11 +46,11 @@ func launchTarget(n *node) string {
 // --launch shim, which is itself the foreground process at that point).
 //
 // asAdmin is the Ctrl+Shift+click request: run this entry elevated even though
-// its config does not say so. It is dropped for a target that can never be
-// elevated (see canElevate), which then simply opens as it would on a plain
-// click.
+// its config does not say so. Either way of asking is dropped for a target that
+// can never be elevated (see canElevate), which then simply opens as it would on
+// a plain click.
 func launch(n *node, owner syscall.Handle, asAdmin bool) error {
-	elevate := n.elevated || (asAdmin && canElevate(n))
+	elevate := wantsElevation(n, asAdmin)
 	verb := (*uint16)(nil)
 	if elevate {
 		verb = utf16Ptr("runas")
@@ -96,9 +97,15 @@ func launch(n *node, owner syscall.Handle, asAdmin bool) error {
 	}
 }
 
+// wantsElevation reports whether a launch goes through the UAC prompt: the
+// config or the click asked for it, and the target is something to elevate.
+func wantsElevation(n *node, asAdmin bool) bool {
+	return (n.elevated || asAdmin) && canElevate(n)
+}
+
 // canElevate reports whether running a target as administrator means anything,
-// which decides whether a Ctrl+Shift+click asks for elevation or opens the
-// entry as usual.
+// which decides whether a request to do so is followed or the entry opens as
+// usual.
 //
 // What is ruled out is what Windows cannot elevate at all: a folder (Explorer
 // always runs unelevated), a URL or other URI such as ms-settings: (the handler
@@ -114,6 +121,9 @@ func canElevate(n *node) bool {
 	t := n.exec
 	if t == "" || strings.HasPrefix(t, "::") || hasURIScheme(t) {
 		return false
+	}
+	if !shareReachable(t) {
+		return true // unknown, and not worth freezing the menu to find out
 	}
 	if fi, err := os.Stat(t); err == nil && fi.IsDir() {
 		return false
@@ -200,6 +210,40 @@ func runLaunch(opts options) int {
 	return 0
 }
 
+// findProgram returns the full path of a program named without one, looking
+// where ShellExecuteEx does: along the search path, then in the App Paths
+// registry key, which is how "firefox.exe" starts without being on the PATH. It
+// returns "" for anything that is not a bare name, and for a program that is not
+// there.
+func findProgram(name string) string {
+	if name == "" || strings.ContainsAny(name, `\/:`) {
+		return ""
+	}
+	names := []string{name}
+	if filepath.Ext(name) == "" {
+		names = []string{name + ".com", name + ".exe", name + ".bat", name + ".cmd"}
+	}
+	alias := ""
+	for _, n := range names {
+		p := searchPath(n)
+		if p == "" {
+			continue
+		}
+		if fi, err := os.Lstat(p); err != nil || fi.Size() > 0 {
+			return p
+		}
+		// An app execution alias, like the wt.exe in WindowsApps: an empty file
+		// that starts, but holds no icon. App Paths may know the real program.
+		alias = p
+	}
+	for _, n := range names {
+		if p := appPath(n); p != "" {
+			return p
+		}
+	}
+	return alias
+}
+
 // quoteArgs joins arguments into a single command line.
 //
 // The array form in config.json exists so paths with spaces cannot be
@@ -247,13 +291,17 @@ func quoteArg(s string) string {
 
 // openPath hands a path to the shell with the default verb. Used for the
 // "Edit config" command and the config-error item.
-func openPath(path string) {
+func openPath(path string) error {
 	p := utf16Ptr(path)
 	var sei SHELLEXECUTEINFOW
 	sei.Size = uint32(unsafe.Sizeof(sei))
 	sei.Mask = seeMaskNoAsync | seeMaskFlagNoUI
 	sei.File = p
 	sei.Show = swShowNormal
-	shellExecute(&sei)
+	ok, errno := shellExecute(&sei)
 	runtime.KeepAlive(p)
+	if !ok {
+		return errno
+	}
+	return nil
 }

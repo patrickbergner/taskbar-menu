@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -185,5 +186,72 @@ func TestCanElevate(t *testing.T) {
 		if got := canElevate(c.n); got != c.want {
 			t.Errorf("%s: canElevate = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// appPathsOnlyProgram returns a program that is installed here and is found
+// through the App Paths registry key alone, as most browsers are.
+func appPathsOnlyProgram(t *testing.T) (name, path string) {
+	t.Helper()
+	for _, name := range []string{"msedge.exe", "chrome.exe", "firefox.exe", "excel.exe", "wmplayer.exe", "iexplore.exe"} {
+		if path := appPath(name); path != "" && searchPath(name) == "" {
+			return name, path
+		}
+	}
+	t.Skip("no such program is installed here")
+	return "", ""
+}
+
+// ShellExecuteEx finds more than what is on the PATH, and so must what predicts
+// it: the icon and --config-check.
+func TestFindProgram(t *testing.T) {
+	cmd := expandEnv(`%SystemRoot%\System32\cmd.exe`)
+	for _, name := range []string{"cmd", "cmd.exe", "CMD.EXE"} {
+		if got := findProgram(name); !samePath(got, cmd) {
+			t.Errorf("findProgram(%q) = %q, want %q", name, got, cmd)
+		}
+	}
+	for _, s := range []string{"", cmd, `.\cmd.exe`, "tools/cmd.exe", "C:cmd.exe", "https://example.com/", "no-such-program-here", "no-such-program-here.exe"} {
+		if got := findProgram(s); got != "" {
+			t.Errorf("findProgram(%q) = %q, want nothing", s, got)
+		}
+	}
+	name, path := appPathsOnlyProgram(t)
+	for _, n := range []string{name, name[:len(name)-len(".exe")]} {
+		if got := findProgram(n); !samePath(got, path) {
+			t.Errorf("findProgram(%q) = %q, want %q", n, got, path)
+		}
+	}
+}
+
+// "elevated" in the config and Ctrl+Shift+click follow the same rule: a folder
+// or a URL cannot be elevated and opens as usual.
+func TestWantsElevation(t *testing.T) {
+	dir := t.TempDir()
+	for _, c := range []struct {
+		name             string
+		n                *node
+		asAdmin, elevate bool
+	}{
+		{"program", &node{exec: "cmd.exe"}, false, false},
+		{"program, Ctrl+Shift", &node{exec: "cmd.exe"}, true, true},
+		{"program, configured", &node{exec: "cmd.exe", elevated: true}, false, true},
+		{"folder, Ctrl+Shift", &node{exec: dir}, true, false},
+		{"folder, configured", &node{exec: dir, elevated: true}, false, false},
+		{"URL, configured", &node{exec: "https://example.com/", elevated: true}, false, false},
+		{"settings page, configured", &node{exec: "ms-settings:display", elevated: true}, false, false},
+	} {
+		if got := wantsElevation(c.n, c.asAdmin); got != c.elevate {
+			t.Errorf("%s: %v, want %v", c.name, got, c.elevate)
+		}
+	}
+}
+
+// "Open config.json" on a fresh install, where there is no config.json yet. The
+// caller can only report what it is told.
+func TestOpenPathReportsAMissingFile(t *testing.T) {
+	err := openPath(filepath.Join(t.TempDir(), "config.json"))
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("error = %v, want file not found", err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -59,12 +60,13 @@ const (
 	maxLimit     = 2000
 )
 
-// walkBudget bounds a single population, whatever it costs per entry.
+// walkBudget bounds what a single population spends on asking the shell, which
+// is what costs time per entry: enumerating one of its folders, and looking up
+// the localized names in a directory.
 //
-// nodes stops a pathological tree; deadline stops a slow one. The deadline only
-// takes effect between entries, so it bounds a shell enumeration (one COM call
-// per item) but cannot interrupt a single blocking directory read; that case --
-// a folder entry on a disconnected UNC path -- is covered by readDirTimeout.
+// The deadline only takes effect between entries, so it cannot interrupt a
+// single blocking directory read. That case is covered by shareReachable for a
+// share that is not there, and by readDirTimeout for a disk that is slow.
 type walkBudget struct {
 	nodes    int
 	deadline time.Time
@@ -214,16 +216,14 @@ func (a *appState) expand(d *dynSource) []*node {
 		return a.nonEmpty(a.expandSettings())
 	}
 
-	var out []*node
-	if d.openLabel != "" && len(d.roots) > 0 {
-		open := a.leafNode(fmt.Sprintf(ui.OpenFolderFormat, d.openLabel), d.roots[0])
-		sep := &node{separator: true, disabled: true}
-		a.register(sep)
-		out = append(out, open, sep)
+	entries := a.nonEmpty(a.expandFolder(d.roots, d.depth, d.limit, d.sort, b))
+	if d.openLabel == "" || len(d.roots) == 0 {
+		return entries
 	}
-
-	out = append(out, a.expandFolder(d.roots, d.depth, d.limit, d.sort, b)...)
-	return a.nonEmpty(out)
+	open := a.leafNode(fmt.Sprintf(ui.OpenFolderFormat, d.openLabel), d.roots[0])
+	sep := &node{separator: true, disabled: true}
+	a.register(sep)
+	return append([]*node{open, sep}, entries...)
 }
 
 // nonEmpty replaces nothing at all with a visible "(empty)", since a popup of
@@ -237,7 +237,8 @@ func (a *appState) nonEmpty(out []*node) []*node {
 
 // expandShell lists a shell namespace folder. Unlike a directory these are
 // sorted by the shell already, but not always the way a menu wants, so the
-// display names are re-sorted here for the same reason folders are.
+// display names are re-sorted here for the same reason folders are. Drives go by
+// their letter, as in Explorer: their display names start with the volume label.
 func (a *appState) expandShell(d *dynSource, b *walkBudget) []*node {
 	if len(d.roots) == 0 {
 		return nil
@@ -252,7 +253,10 @@ func (a *appState) expandShell(d *dynSource, b *walkBudget) []*node {
 		kept = append(kept, e)
 	}
 	sort.SliceStable(kept, func(i, j int) bool {
-		return strings.ToLower(kept[i].display) < strings.ToLower(kept[j].display)
+		if d.drivesOnly {
+			return compareNames(kept[i].parsing, kept[j].parsing) < 0
+		}
+		return compareNames(kept[i].display, kept[j].display) < 0
 	})
 
 	// A listing the deadline cut short is as incomplete as one the limit cut,
@@ -314,6 +318,10 @@ func (a *appState) expandFolder(roots []string, depth, limit int, sortMode strin
 		// A missing root is normal rather than exceptional: the per-user Start
 		// Menu tree does not exist on a fresh profile, and %PUBLIC%\Desktop may
 		// be absent. Only every root failing produces an empty menu.
+		if !shareReachable(root) {
+			timedOut = true
+			continue
+		}
 		ents, err := readDirWithin(root, readDirTimeout)
 		if err == errReadDirTimeout {
 			timedOut = true
@@ -323,7 +331,7 @@ func (a *appState) expandFolder(roots []string, depth, limit int, sortMode strin
 		if err != nil {
 			continue
 		}
-		lists = append(lists, collectEntries(root, ents))
+		lists = append(lists, collectEntries(root, ents, b))
 	}
 
 	merged := mergeLevels(lists)
@@ -352,7 +360,7 @@ func (a *appState) expandFolder(roots []string, depth, limit int, sortMode strin
 	// Only when something is actually missing. A level is listed in one go and
 	// the levels below are populated lazily with budgets of their own, so a
 	// budget that ran out while this level was listed cut nothing off; a root
-	// that timed out did. Either way the overflow entry opens the folder in
+	// that did not answer did. Either way the overflow entry opens the folder in
 	// Explorer, which waits as long as the share needs.
 	if truncated || timedOut {
 		out = append(out, a.moreNode(roots))
@@ -361,7 +369,7 @@ func (a *appState) expandFolder(roots []string, depth, limit int, sortMode strin
 }
 
 // readDirTimeout bounds one directory listing. os.ReadDir cannot be cancelled,
-// and on a disconnected UNC path it blocks until the SMB client gives up --
+// and on a share that is lost midway it blocks until the SMB client gives up --
 // tens of seconds with the menu frozen on screen, since this runs inside
 // WM_INITMENUPOPUP. Generous on purpose: a local disk spinning up must still
 // make it.
@@ -499,11 +507,15 @@ type dirEntry struct {
 
 // collectEntries turns one ReadDir result into level entries, dropping what a
 // menu should never show.
-func collectEntries(root string, ents []os.DirEntry) []dirEntry {
+//
+// The names Explorer shows come from the shell, at up to half a millisecond
+// each, so it is asked only where there is something to learn, and only while
+// the budget lasts. An entry after that goes by its name on disk.
+func collectEntries(root string, ents []os.DirEntry, b *walkBudget) []dirEntry {
 	// desktop.ini is the only thing that can rename a file, so the level can
-	// decide once whether any of its files need the lookup at all -- and almost
-	// no folder on the machine has one. See localizedName.
-	renames := hasDesktopIni(ents)
+	// decide once whether any of its files need the lookup at all. See
+	// localizedName.
+	renames := renamesFiles(root, ents)
 
 	out := make([]dirEntry, 0, len(ents))
 	for _, e := range ents {
@@ -528,13 +540,16 @@ func collectEntries(root string, ents []os.DirEntry) []dirEntry {
 		if !d.dir {
 			d.size = info.Size()
 		}
+		// The desktop.ini that renames a folder is the one inside it, which this
+		// level cannot see. But Windows only looks for one in a folder that is
+		// marked read-only, so the mark tells which folders to ask about. (The
+		// system attribute counts as well, but hides the folder from the menu.)
+		customized := false
 		if wd, ok := info.Sys().(*syscall.Win32FileAttributeData); ok {
 			d.created = time.Unix(0, wd.CreationTime.Nanoseconds())
+			customized = d.dir && wd.FileAttributes&syscall.FILE_ATTRIBUTE_READONLY != 0
 		}
-		// A directory is asked whatever this level says, because the desktop.ini
-		// that renames a folder is the one inside it, which the level above
-		// cannot see.
-		if renames || d.dir {
+		if (renames || customized) && !b.spent() {
 			if l := localizedName(full); l != "" {
 				d.label = l
 			}
@@ -551,13 +566,16 @@ func collectEntries(root string, ents []os.DirEntry) []dirEntry {
 // anything in that listing is renamed.
 const desktopIni = "desktop.ini"
 
-func hasDesktopIni(ents []os.DirEntry) bool {
-	for _, e := range ents {
-		if strings.EqualFold(e.Name(), desktopIni) {
-			return true
-		}
+// renamesFiles reports whether a folder's desktop.ini gives files in it another
+// name. Few do: most only set the icon or the name of the folder itself, like
+// the ones in Downloads and Documents, which can hold thousands of files.
+func renamesFiles(root string, ents []os.DirEntry) bool {
+	i := slices.IndexFunc(ents, func(e os.DirEntry) bool { return skipEntry(e.Name()) })
+	if i < 0 {
+		return false
 	}
-	return false
+	raw, err := os.ReadFile(filepath.Join(root, ents[i].Name()))
+	return err != nil || strings.Contains(strings.ToLower(string(decodeText(raw))), "[localizedfilenames]")
 }
 
 func skipEntry(name string) bool {
@@ -670,7 +688,8 @@ const (
 // regardless of mode -- a submenu that mixed them would defeat the point of
 // browsing a folder as a menu. Within each group, mode picks the ordering; a
 // tie (including plain nameAsc, and any unrecognised mode) falls back to the
-// case-insensitive label, then the raw path, for a fully stable order.
+// label as Explorer orders names (see compareNames), then the raw path, for a
+// fully stable order.
 //
 // It is what Explorer does and what the classic cascading Start menu did, so
 // nameAsc is what the muscle memory expects. Sorting on the label rather than
@@ -700,8 +719,8 @@ func sortDirEntries(e []dirEntry, mode string) {
 func sortLess(a, b dirEntry, mode string) (less, ok bool) {
 	switch mode {
 	case sortNameDesc:
-		if la, lb := strings.ToLower(a.label), strings.ToLower(b.label); la != lb {
-			return la > lb, true
+		if c := compareNames(a.label, b.label); c != 0 {
+			return c > 0, true
 		}
 	case sortTypeAsc, sortTypeDesc:
 		if a.dir {
@@ -743,9 +762,8 @@ func sortLess(a, b dirEntry, mode string) (less, ok bool) {
 
 // labelLess is the tiebreak every mode falls back to.
 func labelLess(a, b dirEntry) bool {
-	la, lb := strings.ToLower(a.label), strings.ToLower(b.label)
-	if la != lb {
-		return la < lb
+	if c := compareNames(a.label, b.label); c != 0 {
+		return c < 0
 	}
 	return strings.ToLower(a.path) < strings.ToLower(b.path)
 }

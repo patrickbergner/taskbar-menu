@@ -262,9 +262,11 @@ func (a *appState) onDrawItem(dis *DRAWITEMSTRUCT) bool {
 	// border hook could catch. arrowW above only reserves room so the label
 	// doesn't run into it. Instead, a correctly-coloured replacement is posted
 	// for right after this redraw cycle finishes; see wmFixArrows in main.go
-	// and paintSubmenuArrows in border.go.
-	if n.hasSubmenu() && borderHook != 0 {
-		postMessage(a.hwnd, wmFixArrows, 0, 0)
+	// and paintSubmenuArrows in border.go. One message is enough for all of them:
+	// it repaints every arrow, so one per item would take two hundred folders
+	// through two hundred repaints of two hundred arrows.
+	if n.hasSubmenu() && borderHook != 0 && !a.arrowsPending {
+		a.arrowsPending = postMessage(a.hwnd, wmFixArrows, 0, 0)
 	}
 	return true
 }

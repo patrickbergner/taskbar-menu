@@ -6,10 +6,12 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"unsafe"
 )
 
 func TestIsImageFile(t *testing.T) {
@@ -262,6 +264,130 @@ func TestRenderSVGLetterboxes(t *testing.T) {
 	if a := alphaAt(buf, size, size/2, 30); a > 50 {
 		t.Errorf("bottom band should be transparent, alpha=%d", a)
 	}
+}
+
+// The size a document gives itself must not matter: an icon-sized piece of its
+// top left corner is what one with a width and height used to come out as, and
+// that is empty for most drawings.
+func TestRenderSVGIgnoresTheDocumentsOwnSize(t *testing.T) {
+	comSetup(t)
+	skipSVGUnlessAMD64(t)
+
+	const size = 32
+	const circle = `><circle cx="128" cy="128" r="126" fill="#ff0000"/></svg>`
+	for _, attrs := range []string{
+		`viewBox="0 0 256 256"`,
+		`viewBox="0 0 256 256" width="256" height="256"`,
+		`viewBox="0 0 256 256" width="24px" height="24px"`,
+		`viewBox="0 0 256 256" width="100%" height="100%"`,
+		`viewBox="0 0 256 256" width="3in"`,
+		`width="256" height="256"`,
+	} {
+		path := filepath.Join(t.TempDir(), "circle.svg")
+		mustWrite(t, path, `<?xml version="1.0"?><!-- drawn --><svg xmlns="http://www.w3.org/2000/svg" `+attrs+circle)
+		buf, ok := renderSVG(path, size)
+		if !ok {
+			t.Errorf("%s: renderSVG failed", attrs)
+			continue
+		}
+		for _, p := range []struct {
+			x, y   int32
+			opaque bool
+		}{
+			{size / 2, size / 2, true},
+			{size / 2, 1, true}, {size / 2, size - 2, true}, {1, size / 2, true}, {size - 2, size / 2, true},
+			{0, 0, false}, {size - 1, 0, false}, {0, size - 1, false}, {size - 1, size - 1, false},
+		} {
+			if a := alphaAt(buf, size, p.x, p.y); (a > 127) != p.opaque {
+				t.Errorf("%s: alpha at %d,%d is %d, want opaque=%v", attrs, p.x, p.y, a, p.opaque)
+			}
+		}
+	}
+}
+
+func TestSVGSize(t *testing.T) {
+	cases := []struct {
+		doc  string
+		w, h float64
+		ok   bool
+	}{
+		{`<svg viewBox="0 0 20 10"/>`, 20, 10, true},
+		{`<svg viewBox="-5,-5,20,10"/>`, 20, 10, true},
+		{`<svg width="256" height="128"/>`, 256, 128, true},
+		{`<svg width=" 1in " height="72pt" viewBox="0 0 1 1"/>`, 96, 96, true},
+		{`<svg width="40" viewBox="0 0 20 10"/>`, 40, 20, true},
+		{`<svg width="100%" height="40" viewBox="0 0 20 10"/>`, 80, 40, true},
+		{`<svg width="2em" height="2em" viewBox="0 0 20 10"/>`, 20, 10, true},
+		{"<?xml version=\"1.0\" encoding=\"iso-8859-1\"?>\n<!DOCTYPE svg [ <!ENTITY ns \"http://x\"> ]>\n<!-- <svg width=\"1\"> -->\n<s:svg xmlns:s=\"&ns;\" width=\"7\" height=\"8\">", 7, 8, true},
+		{`<svg width="100%" height="100%"/>`, 0, 0, false},
+		{`<svg width="0" height="0"/>`, 0, 0, false},
+		{`<svg width="-3" height="NaN" viewBox="0 0 x y"/>`, 0, 0, false},
+		{`<svg/>`, 0, 0, false},
+		{`not an SVG`, 0, 0, false},
+	}
+	for _, c := range cases {
+		w, h, ok := svgSize([]byte(c.doc))
+		if ok != c.ok || ok && (math.Abs(w-c.w) > 1e-9 || math.Abs(h-c.h) > 1e-9) {
+			t.Errorf("svgSize(%s) = %v x %v, %v; want %v x %v, %v", c.doc, w, h, ok, c.w, c.h, c.ok)
+		}
+	}
+}
+
+// Windows writes the result of a COM call to the address it was given, while a
+// goroutine stack moves when it has to grow. So what comCall is given must not
+// be on the stack, or the result is lost whenever the stack grows inside it. A
+// goroutine starts with a small stack; trying one depth after the other gets it
+// to grow at every point there is.
+func TestComCallSurvivesAGrowingStack(t *testing.T) {
+	const depths = 1500
+	lost := make(chan int)
+	go func() {
+		// Never unlocked, so the thread ends with this goroutine. The other tests
+		// need theirs in a different COM mode than the one that lets a factory be
+		// used from many threads.
+		runtime.LockOSThread()
+		procCoInitializeEx.Call(0, 0)
+		factory := wicFactory()
+		if factory == nil {
+			lost <- -1
+			return
+		}
+		defer release(factory)
+		n := 0
+		for depth := range depths {
+			result := make(chan unsafe.Pointer)
+			go func() {
+				var got unsafe.Pointer
+				atStackDepth(depth, func() { got = comQI(factory, &iidWICImagingFactory) })
+				result <- got
+			}()
+			if got := <-result; got == nil {
+				n++
+			} else {
+				release(got)
+			}
+		}
+		lost <- n
+	}()
+	switch n := <-lost; {
+	case n < 0:
+		t.Skip("no imaging factory here")
+	case n > 0:
+		t.Errorf("the result was lost at %d of %d stack depths", n, depths)
+	}
+}
+
+// atStackDepth calls f below n small stack frames.
+//
+//go:noinline
+func atStackDepth(n int, f func()) byte {
+	var frame [40]byte
+	if n == 0 {
+		f()
+		return 0
+	}
+	frame[n%len(frame)] = atStackDepth(n-1, f)
+	return frame[(n+1)%len(frame)]
 }
 
 // skipSVGUnlessAMD64 skips the Direct2D tests where renderSVG declines by

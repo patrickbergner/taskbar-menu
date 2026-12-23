@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -41,11 +42,10 @@ type appState struct {
 	cfgErr    error
 	cfgStamp  stamp
 
-	// langFilePath is the external lang/<tag>.json currently in effect, if
-	// any -- "" when the active language is purely embedded. langStamp is
-	// its hot-reload stamp, the same mechanism cfgStamp uses for config.json.
-	langFilePath string
-	langStamp    stamp
+	// langFiles are the external lang/<tag>.json files the active language
+	// depends on, with their hot-reload stamps, the same mechanism cfgStamp uses
+	// for config.json. One that does not exist yet is in here as well.
+	langFiles []watchedFile
 
 	hwnd  syscall.Handle
 	hinst syscall.Handle
@@ -66,10 +66,10 @@ type appState struct {
 
 	builtDPI uint32
 	// menuDirty says the contents are stale while the measurements are still
-	// good -- a dynamic config on every show. Kept apart from builtDPI so that
-	// "rebuild the item tree" and "the DPI changed" stay different questions;
-	// overloading builtDPI = 0 for both made a font and brush recreation the
-	// price of a fresh directory listing.
+	// good -- a dynamic config on every show, and icons on a share that did not
+	// answer. Kept apart from builtDPI so that "rebuild the item tree" and "the
+	// DPI changed" stay different questions; overloading builtDPI = 0 for both
+	// made a font and brush recreation the price of a fresh directory listing.
 	menuDirty bool
 	metrics   metrics
 	palette   palette
@@ -84,6 +84,10 @@ type appState struct {
 
 	trayAdded bool
 	showing   bool
+
+	// arrowsPending is set while a wmFixArrows is in the message queue. That one
+	// covers every arrow on screen, so an item drawn meanwhile needs no other.
+	arrowsPending bool
 
 	// trayHIcon is the extracted notification icon, kept so re-adding the icon
 	// (Explorer restart, "trayIcon" toggled on) does not leak a handle each time.
@@ -134,6 +138,14 @@ func main() {
 	runtime.LockOSThread()
 	initLog()
 
+	// Per-Monitor V2 must be set before any window or DC exists. Doing it here
+	// replaces an application manifest entirely, so the build needs no resource
+	// tooling for DPI awareness. It comes before the command line is looked at
+	// because --launch and --pick-icon open dialogs as well, which Windows would
+	// otherwise scale up as a blurry bitmap.
+	setProcessDPIAware()
+	logf("dpi awareness set")
+
 	opts, err := parseArgs(os.Args[1:])
 	if err != nil {
 		attachParentConsole()
@@ -176,12 +188,6 @@ func main() {
 		os.Exit(formatConfig(defaultConfigPath(opts.cfgPath)))
 	}
 
-	// Per-Monitor V2 must be set before any window or DC exists. Doing it here
-	// replaces an application manifest entirely, so the build needs no resource
-	// tooling for DPI awareness.
-	setProcessDPIAware()
-	logf("dpi awareness set")
-
 	// The instance is identified by the config file it serves, so a launch only
 	// reuses a resident server when it targets the same config -- another config
 	// starts its own server instead of hijacking the first one.
@@ -192,8 +198,8 @@ func main() {
 	// Fast path: a server is already resident for this config, so hand it the
 	// cursor position and get out. This is the branch that runs on every taskbar
 	// click, and it is why the menu feels instant.
-	if signalExistingServer(class, mutex) {
-		logf("signalled existing server, exiting")
+	if signalExistingServer(class, mutex, !opts.background) {
+		logf("a server is already running, exiting")
 		return
 	}
 	logf("becoming the server")
@@ -318,7 +324,8 @@ All options:
       --launch <id>       Start the launcher entry with this id (or label)
       --make-launcher <id>  Write a pinnable .lnk for one launcher entry
       --make-launchers    Write a .lnk for every launcher entry
-      --out <dir>         Output directory for shortcuts (default: .\Launchers)
+      --out <dir>         Output directory for shortcuts (default: Launchers
+                          next to the exe)
   -h, --help              This text
   -v, --version           Version
 `, version)
@@ -358,11 +365,8 @@ func checkConfig(path string) int {
 	if len(cfg.Launchers) > 0 {
 		fmt.Printf("\nlaunchers:\n")
 		for _, l := range cfg.Launchers {
-			target := l.Exec
-			if l.AppID != "" {
-				target = "appId: " + l.AppID
-			}
-			fmt.Printf("  %-24s %s\n", l.Id, target)
+			target, note := describeTarget(l.Exec, l.AppID, l.Special, l.confirms())
+			fmt.Printf("  %-24s %s%s\n", l.Id, target, note)
 		}
 		fmt.Printf("\n%d launcher(s)\n", len(cfg.Launchers))
 	}
@@ -403,25 +407,7 @@ func printItems(items []Item, indent string) (leaves, subs, seps int) {
 			fmt.Printf("%s%s  >  (%s)\n", indent, it.Label, dynSummary(dyn))
 			subs++
 		default:
-			// A Store app is named by its AppUserModelID rather than a path;
-			// there is nothing on disk to stat, so it is reported as-is. A
-			// surviving special is a built-in with no target at all.
-			target := it.Exec
-			note := ""
-			if it.Special != "" {
-				target = "built-in: " + it.Special
-				if it.confirms() {
-					note = "   [confirms]"
-				}
-			} else if it.AppID != "" {
-				target = "appId: " + it.AppID
-			} else if urlScheme(it.Exec) == "" {
-				if _, err := os.Stat(it.Exec); err != nil {
-					if searchPath(it.Exec) == "" {
-						note = "   [target not found]"
-					}
-				}
-			}
+			target, note := describeTarget(it.Exec, it.AppID, it.Special, it.confirms())
 			iconExec := it.Exec
 			if it.AppID != "" {
 				iconExec = appsFolderPrefix + it.AppID
@@ -443,21 +429,48 @@ func printItems(items []Item, indent string) (leaves, subs, seps int) {
 	return
 }
 
+// describeTarget is what --config-check prints for something that launches: its
+// target, and a note when that cannot be found.
+//
+// A Store app is named by its AppUserModelID rather than a path, and a URL or a
+// shell namespace path is not a file either; there is nothing on disk to stat,
+// so they are reported as they are. A special that is still one at this point is
+// a built-in with no target at all.
+func describeTarget(exec, appID, special string, confirms bool) (target, note string) {
+	switch {
+	case special != "":
+		if confirms {
+			note = "   [confirms]"
+		}
+		return "built-in: " + special, note
+	case appID != "":
+		return "appId: " + appID, ""
+	case isShellMoniker(exec) || urlScheme(exec) != "":
+		return exec, ""
+	}
+	if _, err := os.Stat(exec); err != nil && findProgram(exec) == "" {
+		note = "   [target not found]"
+	}
+	return exec, note
+}
+
 // ---------------------------------------------------------------------------
 // Single instance
 // ---------------------------------------------------------------------------
 
-// signalExistingServer posts to an already-running instance if there is one.
+// signalExistingServer reports whether another instance is already running, and
+// has it show the menu if show is set. A start with --background does not: it
+// asks for a resident instance, and there is one.
 //
 // AllowSetForegroundWindow matters here: this process was started by a user
 // click and therefore holds foreground privilege, while the resident server
 // does not. Handing the privilege over is what lets the server's menu take
 // focus -- and therefore dismiss itself when the user clicks elsewhere.
-func signalExistingServer(class, mutex string) bool {
+func signalExistingServer(class, mutex string, show bool) bool {
 	pt := getCursorPos()
 
 	if hwnd := findWindow(class); hwnd != 0 {
-		return poke(hwnd, pt)
+		return !show || poke(hwnd, pt)
 	}
 
 	// No window yet. Another instance may still be starting up, so take the
@@ -476,7 +489,7 @@ func signalExistingServer(class, mutex string) bool {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if hwnd := findWindow(class); hwnd != 0 {
-			return poke(hwnd, pt)
+			return !show || poke(hwnd, pt)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -523,7 +536,12 @@ func runServer(opts options, cfgPath, class string) {
 	logf("config loaded: err=%v items=%d warnings=%d", a.cfgErr, len(a.cfg.Items), len(a.cfg.Warnings))
 	logf("tray icon added=%v", a.trayAdded)
 
-	if !opts.background {
+	if opts.background {
+		// Nobody is waiting yet, which makes this the time to extract the icons.
+		// The first click then finds the menu ready.
+		p := resolvePlacement(getCursorPos(), a.cfg.Anchor)
+		a.ensureBuilt(p.dpi, p.work)
+	} else {
 		a.showMenu(getCursorPos())
 	}
 
@@ -617,6 +635,7 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		// popup is re-checked rather than just the one that triggered this,
 		// since it is one cheap pass and avoids tracking which window a given
 		// WM_DRAWITEM belonged to.
+		a.arrowsPending = false
 		for h := range borderOrigProcs {
 			paintSubmenuArrows(h)
 		}
@@ -807,8 +826,7 @@ func (a *appState) invoke(id uint32, asAdmin bool) {
 // file watcher here.
 func (a *appState) reload(force bool) {
 	cfgSt := statStamp(a.cfgPath)
-	langSt := statStamp(a.langFilePath) // stamp{} when langFilePath is ""; compares equal to itself
-	if !force && cfgSt.equal(a.cfgStamp) && langSt.equal(a.langStamp) {
+	if !force && cfgSt.equal(a.cfgStamp) && !slices.ContainsFunc(a.langFiles, watchedFile.changed) {
 		return
 	}
 	a.cfgStamp = cfgSt
@@ -822,12 +840,17 @@ func (a *appState) reload(force bool) {
 	if err != nil {
 		a.cfgErr = err
 		a.cfg = defaultConfig()
+		if isReadError(err) {
+			// Locked by an editor or a virus scanner, say. That passes without
+			// the file changing, so the next show has to try again regardless. A
+			// missing file has this stamp anyway and is waited for as usual.
+			a.cfgStamp = stamp{}
+		}
 	} else {
 		a.cfgErr = nil
 		a.cfg = cfg
 	}
-	a.langFilePath = lr.watch
-	a.langStamp = statStamp(a.langFilePath)
+	a.langFiles = lr.watch
 
 	purgeCaches()
 	a.builtDPI = 0 // force a full rebuild, measurements included
@@ -894,6 +917,7 @@ func (a *appState) ensureBuilt(dpi uint32, work RECT) {
 		a.bgBrush = createSolidBrush(a.palette.bg)
 	}
 
+	iconsMissing = false
 	var nodes []*node
 	if a.cfgErr != nil {
 		nodes = a.errorNodes(a.cfgErr.Error())
@@ -927,12 +951,19 @@ func (a *appState) ensureBuilt(dpi uint32, work RECT) {
 	}
 
 	a.builtDPI = dpi
-	a.menuDirty = false
+	a.menuDirty = iconsMissing // the share may answer by the next show
 	logf("menu built: dpi=%d entries=%d remeasure=%v dynamic=%v took=%v",
 		dpi, len(nodes), remeasure, a.cfg.HasDynamic, time.Since(started))
 }
 
-func (a *appState) openConfig() { openPath(a.cfgPath) }
+// openConfig opens the config file in its editor. It can fail in ways only the
+// user can fix, a config.json that has not been created yet above all, so it says
+// so instead of doing nothing.
+func (a *appState) openConfig() {
+	if err := openPath(a.cfgPath); err != nil {
+		a.notify(windowTitle, fmt.Sprintf(ui.NotifyOpenFailedFormat, filepath.Base(a.cfgPath), err.Error()), niifError)
+	}
+}
 
 func (a *appState) primaryDPI() uint32 {
 	return getDpiForMonitor(monitorFromPoint(POINT{}, monitorDefaultToNearest))

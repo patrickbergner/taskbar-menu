@@ -16,9 +16,9 @@ import (
 // Finding 1: a special without its own label must be named in the config's
 // language on the very first load, not only after a second reload.
 func TestReloadNamesSpecialsInConfigLanguageOnFirstLoad(t *testing.T) {
-	savedUI, savedLocale := ui, detectUserLocale
-	t.Cleanup(func() { ui, detectUserLocale = savedUI, savedLocale })
-	detectUserLocale = func() string { return "de-DE" }
+	savedUI, savedLanguage := ui, detectDisplayLanguage
+	t.Cleanup(func() { ui, detectDisplayLanguage = savedUI, savedLanguage })
+	detectDisplayLanguage = func() string { return "de-DE" }
 	ui = englishDefaults() // what a freshly started process holds
 
 	path := filepath.Join(t.TempDir(), "config.json")

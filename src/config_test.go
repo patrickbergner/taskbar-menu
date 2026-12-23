@@ -6,9 +6,13 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"unicode/utf16"
+	"unsafe"
 )
 
 func writeConfig(t *testing.T, body string) string {
@@ -63,6 +67,34 @@ func TestLoadConfigSyntaxError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "line ") {
 		t.Errorf("error should name a line: %v", err)
+	}
+}
+
+// The position has to be the one an editor shows: the character at fault, counted
+// in characters, or the end of a file that stops too early.
+func TestConfigErrorPosition(t *testing.T) {
+	cases := []struct{ name, body, want string }{
+		{"stray character", "{\n  \"items\": [\n    { \"label\": \"A\", }\n  ]\n}", "line 3 col 21"},
+		{"first character", "x", "line 1 col 1"},
+		{"behind umlauts", `{ "label": "Größe" x }`, "line 1 col 20"},
+		{"wrong type", "{\n  \"iconSize\": \"16\"\n}", "line 2 col 18"}, // the end of the value
+		{"cut off", "{\n  \"items\": [", "line 2 col 13"},
+		{"empty", "", "line 1 col 1"},
+	}
+	for _, c := range cases {
+		_, err := LoadConfig(writeConfig(t, c.body))
+		if err == nil || !strings.HasPrefix(err.Error(), c.want+": ") {
+			t.Errorf("%s: error %q, want it at %s", c.name, err, c.want)
+		}
+	}
+}
+
+// One closing brace too many ends the config early. What comes after it, here
+// the launchers, must not be ignored without a word.
+func TestContentAfterTheConfigIsAnError(t *testing.T) {
+	_, err := LoadConfig(writeConfig(t, "{\n  \"items\": [{\"label\":\"A\",\"exec\":\"a.exe\"}]\n  },\n  \"launchers\": []\n}"))
+	if err == nil || !strings.HasPrefix(err.Error(), "line 3 col 4: ") {
+		t.Errorf("error = %v, want one at line 3 col 4", err)
 	}
 }
 
@@ -268,14 +300,31 @@ func TestExpandEnv(t *testing.T) {
 		{`%TBM_TEST_DIR%\app.exe`, `C:\Data\Tools\app.exe`},
 		{`no vars here`, `no vars here`},
 		{`%TBM_NOT_SET%\x`, `%TBM_NOT_SET%\x`}, // left visible so a typo is obvious
-		{`100%% sure`, `100% sure`},
 		{`trailing %`, `trailing %`},
 		{``, ``},
+		// A percent sign that starts no variable must not swallow the next one.
+		{`50% of %TBM_TEST_DIR%`, `50% of C:\Data\Tools`},
+		{`https://e.com/a%20b?u=%TBM_TEST_DIR%`, `https://e.com/a%20b?u=C:\Data\Tools`},
+		{`%TBM_NOT_SET%TBM_TEST_DIR%`, `%TBM_NOT_SETC:\Data\Tools`},
 	}
+	windows := kernel32.NewProc("ExpandEnvironmentStringsW")
 	for _, c := range cases {
 		if got := expandEnv(c.in); got != c.want {
 			t.Errorf("expandEnv(%q) = %q, want %q", c.in, got, c.want)
 		}
+		if c.in == "" {
+			continue
+		}
+		p, buf := utf16Ptr(c.in), make([]uint16, 256)
+		windows.Call(uintptr(unsafe.Pointer(p)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		runtime.KeepAlive(p)
+		if got := utf16ToString(buf); got != c.want {
+			t.Errorf("Windows expands %q to %q, not %q", c.in, got, c.want)
+		}
+	}
+	// The one difference to Windows: a doubled percent sign is a literal one.
+	if got := expandEnv(`100%% sure`); got != `100% sure` {
+		t.Errorf("expandEnv(100%%%% sure) = %q", got)
 	}
 }
 
@@ -298,9 +347,9 @@ func TestExpandEnvAppliedToConfig(t *testing.T) {
 	}
 }
 
-// Notepad and PowerShell's Set-Content write a UTF-8 BOM by default, and
-// encoding/json rejects one outright. Since the whole point of hot reload is
-// that the file gets edited in whatever is at hand, the loader has to cope.
+// Some editors start a file with a BOM, and encoding/json rejects one outright.
+// Since the whole point of hot reload is that the file gets edited in whatever
+// is at hand, the loader has to cope.
 func TestLoadConfigToleratesBOMs(t *testing.T) {
 	body := `{"items":[{"label":"A","exec":"a.exe"}]}`
 
@@ -348,18 +397,139 @@ func TestLoadConfigToleratesBOMs(t *testing.T) {
 
 // Non-ASCII labels and paths have to survive the round trip.
 func TestLoadConfigHandlesNonASCII(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
-	body := "{\"items\":[{\"label\":\"Übersicht\",\"exec\":\"C:\\\\x\\\\Straßen und Plätze\\\\Übersicht.xlsx\"}]}"
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+	cfg, err := LoadConfig(writeConfig(t,
+		`{"items":[{"label":"Übersicht","exec":"C:\\x\\Straßen und Plätze\\Übersicht.xlsx"}]}`))
+	if err != nil {
 		t.Fatal(err)
 	}
+	if got, want := cfg.Items[0].Exec, `C:\x\Straßen und Plätze\Übersicht.xlsx`; got != want {
+		t.Errorf("exec = %q, want %q", got, want)
+	}
+}
+
+// ansiText encodes a text in Windows-1252, whose letters are the first 256 of
+// Unicode, and skips the test where the ANSI code page is another one.
+func ansiText(t *testing.T, s string) []byte {
+	t.Helper()
+	if cp, _, _ := procGetACP.Call(); cp != cpWindows1252 && cp != cpUTF8 {
+		t.Skipf("the ANSI code page here is %d", cp)
+	}
+	b := make([]byte, 0, len(s))
+	for _, r := range s {
+		b = append(b, byte(r))
+	}
+	return b
+}
+
+// Windows PowerShell's Set-Content and older editors write the ANSI code page.
+func TestLoadConfigReadsANSI(t *testing.T) {
+	path := writeConfig(t, string(ansiText(t, `{"items":[{"label":"Geräte für Übung","exec":"a.exe"}]}`)))
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `C:\x\Straßen und Plätze\Übersicht.xlsx`
-	if cfg.Items[0].Exec != want {
-		t.Errorf("exec = %q, want %q", cfg.Items[0].Exec, want)
+	if got, want := cfg.Items[0].Label, "Geräte für Übung"; got != want {
+		t.Errorf("label = %q, want %q", got, want)
+	}
+}
+
+// encoding/json drops a key it has no field for without a word, so a typo would
+// pass --config-check and do nothing.
+func TestUnknownKeysAreReported(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `{
+		"$schema": "./config.schema.json", "_comment": "mine", "//": "mine, too", "TrayIcon": false, "tryIcon": false,
+		"items": [
+			{"label":"A","exec":"a.exe","elevatd":true},
+			{"label":"S","items":[{"type":"separator"},{"label":"B","exec":"b.exe","tooltip":"T","shw":"hidden"}]}
+		],
+		"launchers": [{"id":"l","exec":"c.exe","lable":"L"}]
+	}`))
+	if err != nil {
+		t.Fatalf("an unknown key must not fail the file: %v", err)
+	}
+	want := []string{
+		`unknown key "tryIcon", ignored`,
+		`[0]: unknown key "elevatd", ignored`,
+		`[1].items[1]: unknown key "shw", ignored`,
+		`launchers[0]: unknown key "lable", ignored`,
+	}
+	if !slices.Equal(cfg.Warnings, want) {
+		t.Errorf("warnings = %q\nwant %q", cfg.Warnings, want)
+	}
+	if len(cfg.Items) != 2 || len(cfg.Launchers) != 1 {
+		t.Errorf("entries were lost: %d items, %d launchers", len(cfg.Items), len(cfg.Launchers))
+	}
+}
+
+// A value that is not used as written says so.
+func TestIgnoredAndClampedValuesWarn(t *testing.T) {
+	cases := map[string]string{
+		`{"iconSize":999,"items":[{"label":"A","exec":"a.exe"}]}`:                                         "iconSize: 999 is not between 1 and 64, using 64",
+		`{"iconSize":0,"items":[{"label":"A","exec":"a.exe"}]}`:                                           "iconSize: 0 is not between 1 and 64, using 16",
+		`{"items":[{"folder":"C:\\X","depth":-1}]}`:                                                       "depth -1 is below the minimum of 1, using 5",
+		`{"items":[{"folder":"C:\\X","limit":-1}]}`:                                                       "limit -1 is below the minimum of 1, using 200",
+		`{"items":[{"folder":"C:\\X","exec":"a.exe"}]}`:                                                   "both folder and exec/appId given, using folder",
+		`{"items":[{"label":"S","appId":"X!Y","items":[{"label":"A","exec":"a.exe"}]}]}`:                  "ignoring exec/appId",
+		`{"items":[{"label":"A","exec":"a.exe"}],"launchers":[{"id":"l","exec":"b.exe","confirm":true}]}`: "confirm only applies to a power action",
+	}
+	for body, want := range cases {
+		cfg, err := LoadConfig(writeConfig(t, body))
+		if err != nil {
+			t.Fatalf("%s: %v", body, err)
+		}
+		if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], want) {
+			t.Errorf("%s\n  warnings = %q, want one with %q", body, cfg.Warnings, want)
+		}
+	}
+}
+
+// A drive and a network share have no name in their path; the entry used to be
+// called "\\".
+func TestFolderLabel(t *testing.T) {
+	cases := map[string]string{
+		`C:\`: `C:\`, `D:`: `D:\`, `C:/`: `C:\`,
+		`C:\Data`: `Data`, `C:\Data\`: `Data`, `C:/Data/Repos`: `Repos`, `C:\.config`: `.config`,
+		`\\server\share`: `\\server\share`, `\\server\share\`: `\\server\share`, `\\server\share\Projects`: `Projects`,
+	}
+	for path, want := range cases {
+		if got := folderLabel(path); got != want {
+			t.Errorf("folderLabel(%q) = %q, want %q", path, got, want)
+		}
+	}
+}
+
+// A warning names the entry by its place in the file, also after an entry
+// before it has been skipped.
+func TestLauncherWarningsCountSkippedEntries(t *testing.T) {
+	cfg, err := LoadConfig(writeConfig(t, `{"launchers":[{"exec":"no-id.exe"},{"id":"a","exec":"a.exe"},{"id":"a","exec":"b.exe"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Warnings) != 2 || !strings.HasPrefix(cfg.Warnings[1], `launchers[2] ("a"): duplicate id`) {
+		t.Errorf("warnings = %q, want the duplicate at launchers[2]", cfg.Warnings)
+	}
+}
+
+// A config that is locked for a moment, by an editor or a virus scanner, comes
+// back without having changed. The error menu must not stay until it does.
+func TestReloadRecoversFromALockedConfig(t *testing.T) {
+	saved := ui
+	t.Cleanup(func() { ui = saved })
+	path := writeConfig(t, `{"items":[{"label":"A","exec":"a.exe"}]}`)
+	h, err := syscall.CreateFile(utf16Ptr(path), syscall.GENERIC_READ, 0, nil, syscall.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := newTestApp()
+	a.cfgPath = path
+	a.reload(true)
+	syscall.CloseHandle(h)
+	if a.cfgErr == nil {
+		t.Fatal("test setup: the locked file could be read")
+	}
+	a.reload(false)
+	if a.cfgErr != nil || len(a.cfg.Items) != 1 {
+		t.Errorf("after the lock is gone: error %v, %d items", a.cfgErr, len(a.cfg.Items))
 	}
 }
 
@@ -409,6 +579,11 @@ func TestElevatedWarnsWhereItCannotApply(t *testing.T) {
 		{"power action", `{"items":[{"special":"lock","elevated":true}]}`, true},
 		{"power launcher", `{"items":[{"label":"A","exec":"a.exe"}],"launchers":[{"id":"l","special":"lock","elevated":true}]}`, true},
 		{"exec launcher", `{"items":[{"label":"A","exec":"a.exe"}],"launchers":[{"id":"l","exec":"a.exe","elevated":true}]}`, false},
+		{"folder in exec", `{"items":[{"label":"F","exec":"C:/Windows","elevated":true}]}`, true},
+		{"URL", `{"items":[{"label":"U","exec":"https://example.com/","elevated":true}]}`, true},
+		{"settings page", `{"items":[{"special":"windowsUpdate","elevated":true}]}`, true},
+		{"URL launcher", `{"items":[{"label":"A","exec":"a.exe"}],"launchers":[{"id":"l","exec":"https://example.com/","elevated":true}]}`, true},
+		{"Store app", `{"items":[{"label":"T","appId":"Microsoft.WindowsTerminal_8wekyb3d8bbwe!App","elevated":true}]}`, false},
 	}
 	for _, c := range cases {
 		cfg, err := LoadConfig(writeConfig(t, c.body))

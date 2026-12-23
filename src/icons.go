@@ -20,6 +20,11 @@ type iconKey struct {
 var (
 	iconCache    = map[iconKey]syscall.Handle{}
 	fallbackIcon syscall.Handle
+
+	// iconsMissing is set when an icon was replaced by a stand-in because the
+	// share it is on did not answer. Nothing about it is cached, and a menu
+	// built with one is built again for the next show; see ensureBuilt.
+	iconsMissing bool
 )
 
 // parseIconSpec splits "C:\path\app.exe,3" into its file and index. Paths may
@@ -137,17 +142,22 @@ func resolveIconSource(exec, iconSpec string) (string, int32) {
 	if s, ok := iconSourceCache[key]; ok {
 		return s.file, s.idx
 	}
-	file, idx := resolveIconSourceUncached(exec, iconSpec)
-	iconSourceCache[key] = iconSource{file: file, idx: idx}
+	file, idx, final := resolveIconSourceUncached(exec, iconSpec)
+	if final {
+		iconSourceCache[key] = iconSource{file: file, idx: idx}
+	}
 	return file, idx
 }
 
-func resolveIconSourceUncached(exec, iconSpec string) (string, int32) {
+// resolveIconSourceUncached does the lookups. final is false for an answer that
+// had to do without looking at the file, because its share does not respond.
+func resolveIconSourceUncached(exec, iconSpec string) (file string, idx int32, final bool) {
 	if iconSpec != "" {
-		return parseIconSpec(iconSpec)
+		file, idx = parseIconSpec(iconSpec)
+		return file, idx, true
 	}
 	if exec == "" {
-		return "", 0
+		return "", 0, true
 	}
 
 	// A shell moniker is kept verbatim as the icon source; iconFor routes it to
@@ -156,17 +166,18 @@ func resolveIconSourceUncached(exec, iconSpec string) (string, int32) {
 	// one, since ms-settings: and friends do register a DefaultIcon that points
 	// at a package resource the extractor cannot read.
 	if isShellMoniker(exec) {
-		return exec, 0
+		return exec, 0, true
 	}
 
 	if scheme := urlScheme(exec); scheme != "" {
 		if file, idx, ok := assocDefaultIcon(scheme); ok {
-			return file, idx
+			return file, idx, true
 		}
-		if exe := assocExecutable(scheme); exe != "" {
-			return exe, 0
-		}
-		return "", 0
+		return assocExecutable(scheme), 0, true
+	}
+
+	if program := findProgram(exec); program != "" {
+		exec = program // "firefox.exe" or "cmd", which starts without a path
 	}
 
 	// A shortcut names an icon rather than holding one, so it is followed to
@@ -174,31 +185,35 @@ func resolveIconSourceUncached(exec, iconSpec string) (string, int32) {
 	// itself be an icon container, a folder or a document, and each of those is
 	// already handled. Walked as a loop rather than by recursing because a link
 	// may point at another link, and a cycle of them must not be a hang.
-	for i := 0; isLinkFile(exec) && i < maxLinkHops; i++ {
+	for i := 0; isLinkFile(exec) && i < maxLinkHops && shareReachable(exec); i++ {
 		icon, idx, target := linkIconSource(exec)
 		if icon != "" {
-			return icon, idx
+			return icon, idx, true
 		}
 		if target == "" || samePath(target, exec) {
 			break
 		}
 		exec = target
 	}
+	if !shareReachable(exec) {
+		file, idx = iconSourceByName(exec)
+		return file, idx, false
+	}
 	// Still a shortcut: nothing extractable behind it, which is what a link onto
 	// a Store app looks like. iconFor sends it to the shell image factory, so it
 	// draws the package logo Explorer draws rather than the generic icon.
 	if isLinkFile(exec) {
-		return exec, 0
+		return exec, 0, true
 	}
 
 	if iconContainers[strings.ToLower(filepath.Ext(exec))] {
-		return exec, 0
+		return exec, 0, true
 	}
 
 	// Only trust the shell when it names a file other than the target itself.
 	shellFile, shellIdx, shellOK := shellIconLocation(exec)
 	if shellOK && !samePath(shellFile, exec) {
-		return shellFile, shellIdx
+		return shellFile, shellIdx, true
 	}
 
 	// The extension decides the type association, but only for a file: a folder
@@ -216,14 +231,30 @@ func resolveIconSourceUncached(exec, iconSpec string) (string, int32) {
 	}
 	if assoc != "" {
 		if file, idx, ok := assocDefaultIcon(assoc); ok {
-			return file, idx
+			return file, idx, true
 		}
 	}
 
 	if shellOK {
-		return shellFile, shellIdx
+		return shellFile, shellIdx, true
 	}
-	return exec, 0
+	return exec, 0, true
+}
+
+// iconSourceByName is the stand-in for a file on a share that does not answer.
+// The name alone still tells the icon of a document, and of a folder, which is
+// what a share itself is; for anything else iconFor falls back to the generic
+// icon.
+func iconSourceByName(path string) (string, int32) {
+	iconsMissing = true
+	assoc := strings.ToLower(filepath.Ext(path))
+	if assoc == "" {
+		assoc = "Folder"
+	}
+	if file, idx, ok := assocDefaultIcon(assoc); ok {
+		return file, idx
+	}
+	return path, 0
 }
 
 func samePath(a, b string) bool {
@@ -243,6 +274,10 @@ func iconFor(file string, idx, size int32) syscall.Handle {
 	key := iconKey{file: file, idx: idx, size: size}
 	if h, ok := iconCache[key]; ok {
 		return h
+	}
+	if !shareReachable(file) {
+		iconsMissing = true
+		return genericIcon() // for now, and so not cached
 	}
 
 	var h syscall.Handle

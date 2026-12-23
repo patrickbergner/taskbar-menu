@@ -35,13 +35,13 @@
                 "cursor"
             ],
             "default": "taskbar",
-            "description": "taskbar pins the menu flush against the taskbar edge while following the cursor along it. cursor opens at the exact pointer position, like menuApp."
+            "description": "taskbar pins the menu flush against the taskbar edge while following the cursor along it. cursor opens at the exact pointer position."
         },
         "language": {
             "type": "string",
             "pattern": "^(auto|[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*)$",
             "default": "auto",
-            "description": "UI language for the tray menu, notifications and dialogs -- not your menu entries, which always show whatever label you gave them, and not the special catalog (English by design). \"auto\" detects the Windows display language at startup; an explicit tag (e.g. \"de\") forces it regardless of the system locale, and \"en\" forces English even where a translation exists. Looks for lang/<tag>.json next to the exe, then an embedded copy, then falls back to English -- never a hard error."
+            "description": "UI language for the tray menu, notifications and dialogs, and for special entries without a label of their own. Your own labels are always shown as you wrote them. \"auto\" follows the Windows display language; an explicit tag (e.g. \"de\") forces a language regardless of that, and \"en\" forces English even where a translation exists. Looks for lang/<tag>.json next to the exe, then an embedded copy, then falls back to English -- never a hard error."
         },
         "items": {
             "type": "array",
@@ -151,7 +151,7 @@
             "properties": {
                 "label": {
                     "type": "string",
-                    "description": "Display text. Required for everything except separators."
+                    "description": "Display text. Required, except for a separator, a special, which brings its own label, and a folder, which is named after the folder."
                 },
                 "type": {
                     "enum": [
@@ -191,7 +191,7 @@
                 "elevated": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Launch via the runas verb, producing a UAC prompt. Only for an entry that launches something: ignored with a warning on a submenu, a folder or a power action. Ctrl+Shift+click elevates any entry for a single run."
+                    "description": "Launch via the runas verb, producing a UAC prompt. Only for an entry that launches a program: ignored with a warning on a submenu, a folder, a URL or a power action. Ctrl+Shift+click elevates any entry for a single run."
                 },
                 "show": {
                     "enum": [
@@ -227,7 +227,7 @@
                     "minimum": 1,
                     "maximum": 2000,
                     "default": 200,
-                    "description": "Maximum entries shown per level of a folder submenu. Anything beyond it is replaced by a clickable \"More…\" entry that opens the folder in Explorer. Values above 2000 are clamped with a warning."
+                    "description": "Maximum entries shown per level of a folder submenu, and in the allApps, drives and controlPanel submenus. Anything beyond it is replaced by a clickable \"More…\" entry that opens the folder in Explorer. Values above 2000 are clamped with a warning."
                 },
                 "sort": {
                     "enum": [
@@ -272,7 +272,7 @@
                 },
                 "label": {
                     "type": "string",
-                    "description": "Display text for the shortcut. Optional; --launch also accepts a label as a fallback key when no id matches."
+                    "description": "Description of the shortcut, which Explorer shows as its tooltip. Optional; --launch also accepts a label as a fallback key when no id matches."
                 },
                 "exec": {
                     "type": "string",
@@ -304,7 +304,7 @@
                 "elevated": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Launch via the runas verb, producing a UAC prompt. Only for an entry that launches something: ignored with a warning on a submenu, a folder or a power action. Ctrl+Shift+click elevates any entry for a single run."
+                    "description": "Launch via the runas verb, producing a UAC prompt. Only for a program: ignored with a warning on a folder, a URL or a power action. Ctrl+Shift+click on the pinned button elevates any launcher for a single run."
                 },
                 "show": {
                     "enum": [

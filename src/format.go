@@ -15,15 +15,24 @@ import (
 // with an "items" submenu still expands so its children are readable.
 //
 // This is a textual reformat, not a round trip through Config: it preserves
-// key order and unknown keys exactly as written, which a re-marshal of the
-// decoded struct would not.
+// key order, unknown keys and even a key given twice exactly as written, which a
+// re-marshal of the decoded struct would not.
 func formatConfig(path string) int {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	body := decodeBOM(raw)
+	body := decodeText(raw)
+
+	// The whole file has to be sound before any of it is rewritten. The token
+	// reader below is done after the first value, and whatever follows it, after
+	// one closing brace too many, would be gone from the file.
+	var whole json.RawMessage
+	if err := json.Unmarshal(body, &whole); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %s: %v\n", path, jsonErrorPosition(body, err), err)
+		return 1
+	}
 
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
@@ -49,21 +58,12 @@ func formatConfig(path string) int {
 	return 0
 }
 
-// orderedObject is a JSON object that remembers the order its keys were
-// written in, which a plain map[string]any would discard.
+// orderedObject is a JSON object as it was written: vals[i] belongs to keys[i].
+// A plain map[string]any would discard the order, and the first of two values
+// given for the same key.
 type orderedObject struct {
 	keys []string
-	vals map[string]any
-}
-
-func (o *orderedObject) set(key string, val any) {
-	if o.vals == nil {
-		o.vals = map[string]any{}
-	}
-	if _, exists := o.vals[key]; !exists {
-		o.keys = append(o.keys, key)
-	}
-	o.vals[key] = val
+	vals []any
 }
 
 // decodeOrdered reads one JSON value from dec. Values are one of:
@@ -90,7 +90,8 @@ func decodeOrdered(dec *json.Decoder) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			obj.set(keyTok.(string), val)
+			obj.keys = append(obj.keys, keyTok.(string))
+			obj.vals = append(obj.vals, val)
 		}
 		if _, err := dec.Token(); err != nil { // consume '}'
 			return nil, err
@@ -166,8 +167,8 @@ func writeObject(buf *bytes.Buffer, obj *orderedObject, depth int, forceBlock bo
 
 	compact := !forceBlock
 	if compact {
-		for _, k := range obj.keys {
-			if hasNestedObject(obj.vals[k]) {
+		for _, v := range obj.vals {
+			if hasNestedObject(v) {
 				compact = false
 				break
 			}
@@ -182,7 +183,7 @@ func writeObject(buf *bytes.Buffer, obj *orderedObject, depth int, forceBlock bo
 			}
 			writeJSONString(buf, k)
 			buf.WriteString(": ")
-			writeValue(buf, obj.vals[k], depth, false)
+			writeValue(buf, obj.vals[i], depth, false)
 		}
 		buf.WriteString(" }")
 		return
@@ -194,7 +195,7 @@ func writeObject(buf *bytes.Buffer, obj *orderedObject, depth int, forceBlock bo
 		buf.WriteString(strings.Repeat(formatIndent, inner))
 		writeJSONString(buf, k)
 		buf.WriteString(": ")
-		writeValue(buf, obj.vals[k], inner, false)
+		writeValue(buf, obj.vals[i], inner, false)
 		if i < len(obj.keys)-1 {
 			buf.WriteByte(',')
 		}

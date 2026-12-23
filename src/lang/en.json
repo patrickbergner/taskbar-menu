@@ -16,6 +16,7 @@
     "more": "More…",
 
     "notifyLaunchFailedFormat": "Could not start %s\n%s",
+    "notifyOpenFailedFormat": "Could not open %s\n%s",
     "notifyConfigErrorFormat": "Config error: %s",
     "notifyReloadedWarningsFormat": "Reloaded %s with %d warning(s)",
     "notifyReloadedFormat": "Reloaded %s",
@@ -60,7 +61,7 @@
         "systemInfo": "System Information",
         "environmentVariables": "Environment Variables",
         "diskCleanup": "Disk Cleanup",
-        "defrag": "Optimise Drives",
+        "defrag": "Optimize Drives",
         "mmc": "Microsoft Management Console",
 
         "controlPanelHome": "Control Panel",
@@ -121,7 +122,7 @@
         "system": "System",
         "devices": "Devices",
         "network": "Network",
-        "personalisation": "Personalisation",
+        "personalisation": "Personalization",
         "apps": "Apps",
         "accounts": "Accounts",
         "timeAndLanguage": "Time and Language",
@@ -152,7 +153,7 @@
         "ms-settings:network-proxy": "Proxy",
 
         "ms-settings:personalization-background": "Background",
-        "ms-settings:personalization-colors": "Colours",
+        "ms-settings:personalization-colors": "Colors",
         "ms-settings:themes": "Themes",
         "ms-settings:lockscreen": "Lock Screen",
         "ms-settings:taskbar": "Taskbar",

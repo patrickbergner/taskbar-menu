@@ -172,15 +172,16 @@ func TestIconResolutionByTargetType(t *testing.T) {
 	}
 }
 
-// The .xlsx entries in the migrated config depend on this specifically: Excel's
-// document icon lives in xlicons.exe, which only the type association reports.
+// Excel's document icon lives in xlicons.exe, which only the type association
+// reports.
 func TestExcelDocumentIconResolvesToExcelsIconFile(t *testing.T) {
 	defer purgeIcons()
 
-	const doc = `C:\Data\Documents\Budget.xlsx`
-	if _, err := os.Stat(doc); err != nil {
-		t.Skipf("%s not present", doc)
+	if _, _, ok := assocDefaultIcon(".xlsx"); !ok {
+		t.Skip("nothing is registered for .xlsx here")
 	}
+	doc := filepath.Join(t.TempDir(), "Budget.xlsx")
+	mustWrite(t, doc, "")
 
 	file, idx := resolveIconSource(doc, "")
 	if samePath(file, doc) {
@@ -190,6 +191,26 @@ func TestExcelDocumentIconResolvesToExcelsIconFile(t *testing.T) {
 
 	if h := iconFor(file, idx, 32); h == 0 || h == genericIcon() {
 		t.Errorf("could not extract a real icon from %s,%d", file, idx)
+	}
+}
+
+// ShellExecuteEx starts "cmd" and "firefox.exe" without a path, so they have an
+// icon to show: a folder and the generic square, respectively, until now.
+func TestResolveIconSourceFindsBareProgramNames(t *testing.T) {
+	defer purgeIcons()
+	cmd := expandEnv(`%SystemRoot%\System32\cmd.exe`)
+	for _, name := range []string{"cmd", "cmd.exe"} {
+		if file, idx := resolveIconSource(name, ""); !samePath(file, cmd) || idx != 0 {
+			t.Errorf("resolveIconSource(%q) = (%q, %d), want %q", name, file, idx, cmd)
+		}
+	}
+	name, path := appPathsOnlyProgram(t)
+	file, idx := resolveIconSource(name, "")
+	if !samePath(file, path) {
+		t.Errorf("resolveIconSource(%q) = %q, want %q", name, file, path)
+	}
+	if iconFor(file, idx, 16) == genericIcon() {
+		t.Errorf("%s still draws the generic icon", name)
 	}
 }
 

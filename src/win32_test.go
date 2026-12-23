@@ -45,6 +45,7 @@ func TestStructSizes(t *testing.T) {
 		{"D2D1_PIXEL_FORMAT", unsafe.Sizeof(D2D1_PIXEL_FORMAT{}), 8},
 		{"D2D1_RENDER_TARGET_PROPERTIES", unsafe.Sizeof(D2D1_RENDER_TARGET_PROPERTIES{}), 28},
 		{"D2D1_COLOR_F", unsafe.Sizeof(D2D1_COLOR_F{}), 16},
+		{"D2D1_MATRIX_3X2_F", unsafe.Sizeof(D2D1_MATRIX_3X2_F{}), 24},
 	}
 	for _, c := range cases {
 		if c.got != c.want {

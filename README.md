@@ -40,7 +40,7 @@ A sample `config.json`:
 ```
 
 The config is read from `config.json` next to the exe, or from `--config <path>`.
-`config.schema.json` ships alongside it, so an editor that honours `$schema` gives completion and
+`config.schema.json` ships alongside it, so an editor that honors `$schema` gives completion and
 validation. [config.example.json](config.example.json) shows one of every supported feature.
 It is also exactly the config the screenshots on this page were taken with.
 
@@ -51,7 +51,7 @@ It is also exactly the config the screenshots on this page were taken with.
 | Key | Default | Meaning |
 |---|---|---|
 | `trayIcon` | `true` | Show a notification-area icon. The process stays resident either way. |
-| `iconSize` | `16` | Icon edge length at 100 % scaling; scaled per monitor DPI. |
+| `iconSize` | `16` | Icon edge length at 100 % scaling (max 64); scaled per monitor DPI. |
 | `theme` | `"auto"` | `auto` \| `dark` \| `light`. `auto` follows the system and updates without a restart. |
 | `anchor` | `"taskbar"` | `taskbar` sits flush against the taskbar edge; `cursor` opens at the exact pointer position. |
 | `language` | `"auto"` | UI language. `auto` detects the Windows display language; an explicit tag like `"de"` forces it. See [Localization](#localization). |
@@ -75,13 +75,15 @@ It is also exactly the config the screenshots on this page were taken with.
 | `openAll` | `false` | Adds an "Open all" entry above a submenu's own entries. See [Nested submenus](#nested-submenus). |
 | `folder` | – | Turns the entry into a submenu listing of a directory. See [Folder submenus](#folder-submenus). |
 | `depth` | `5` | How many directory levels a `folder` submenu descends (max 20). |
-| `limit` | `200` | Maximum entries shown per level of a `folder` submenu (max 2000). |
+| `limit` | `200` | Maximum entries shown per level of a `folder` submenu, and in the `allApps`, `drives` and `controlPanel` submenus (max 2000). |
 | `sort` | `nameAsc` | Sort order for a `folder` submenu's entries. See [Folder submenus](#folder-submenus). |
 
-¹ except for a separator, and for an entry with `special`, which brings its own label.
+¹ except for a separator, for an entry with `special`, which brings its own label, and for one with
+`folder`, which is named after the folder.
 
 `label`, `exec`, `icon`, `cwd` and each `args` element expand `%VAR%` environment references. An unset
-variable is left verbatim, so a typo shows up in the menu instead of silently vanishing.
+variable is left verbatim, so a typo shows up in the menu instead of silently vanishing. A misspelled
+key does not go unnoticed either: it is ignored with a warning, in the menu and from `--config-check`.
 
 ## Features
 
@@ -154,12 +156,12 @@ An entry runs elevated in one of two ways:
 
 Either way, Windows asks for consent first.
 
-Elevation only means something for a program. A folder, a URL or a Settings page opens as usual when
-Ctrl+Shift-clicked. A document cannot be elevated: its file type has no "Run as administrator" verb, so
-a notification says so, rather than the document opening without admin rights.
+Elevation only means something for a program. A folder, a URL or a Settings page opens as usual either
+way. A document cannot be elevated: its file type has no "Run as administrator" verb, so a notification
+says so, rather than the document opening without admin rights.
 
-`elevated` belongs to an entry that launches something. On a submenu, a `folder` or a power action it is
-ignored with a warning, and the entries of a submenu do not inherit it.
+`elevated` belongs to an entry that launches a program. On a submenu, a folder, a URL or a power action it
+is ignored with a warning, and the entries of a submenu do not inherit it.
 
 A pinned launcher needs nothing extra: Ctrl+Shift+click on its taskbar button and Windows starts it
 elevated. The UAC prompt then names Taskbar Menu rather than the target, since that is what the shortcut
@@ -191,7 +193,7 @@ HEIF codecs are free Store extensions).
 A non-square image keeps its aspect ratio: it is scaled to fit the icon box and centered on
 transparency rather than squashed square. An image whose codec is missing (e.g. an `.avif` on a
 machine without the AV1 extension) falls back to the generic icon, exactly like a missing `.dll`.
-The menu item is never dropped.
+So does an `.svg` in the ARM64 version, which cannot draw it. The menu item is never dropped.
 
 Two helpers make the index findable rather than guesswork:
 
@@ -224,19 +226,19 @@ since the set you pin is usually not the set you keep in the menu:
 }
 ```
 
-A launcher entry takes the same launch fields as a menu entry (`exec` / `appId` / `args` / `icon` /
-`cwd` / `elevated` / `show`) plus a required **`id`**:
+A launcher entry takes the same launch fields as a menu entry (`exec` / `appId` / `special` / `args` /
+`icon` / `cwd` / `elevated` / `show` / `confirm`) plus a required **`id`**:
 
 | Key | Default | Meaning |
 |---|---|---|
 | `id` | required | Stable key. `--launch <id>` resolves it and the generated shortcut's AppUserModelID is built from it. Also the `.lnk` file name. |
-| `label` | – | Display text for the shortcut; also accepted by `--launch` as a fallback key. |
-| `exec` / `appId` / `special` / `args` / `icon` / `cwd` / `elevated` / `show` | – | Same meaning as a menu entry. |
+| `label` | – | Description of the shortcut, which Explorer shows as its tooltip; also accepted by `--launch` as a fallback key. |
+| `exec` / `appId` / `special` / `args` / `icon` / `cwd` / `elevated` / `show` / `confirm` | – | Same meaning as a menu entry. |
 
 Generate the shortcuts and pin them:
 
 ```
-TaskbarMenu.exe --make-launchers            write a .lnk for every launcher into .\Launchers
+TaskbarMenu.exe --make-launchers            write a .lnk for every launcher into Launchers, next to the exe
 TaskbarMenu.exe --make-launcher firefox     write just one
 TaskbarMenu.exe --make-launchers --out D:\Pins
 ```
@@ -249,8 +251,8 @@ becoming a running app.
 
 With `trayIcon` enabled (the default), the resident instance also shows a notification-area icon.
 A left click opens the same launcher menu at the cursor; a right click opens a small maintenance
-menu with *Reload config*, *Edit config…* and *Exit*. The tooltip shows the config's filename, so
-multiple instances (each serving a different `--config`) stay tellable apart.
+menu with *Show menu*, *Reload config*, *Edit config…* and *Exit*. The tooltip shows the config's
+filename, so multiple instances (each serving a different `--config`) stay tellable apart.
 
 ![The menu opened from the system tray icon](screenshot-tray.png)
 
@@ -382,9 +384,10 @@ filled:
 
 - `limit` (200 per level): anything beyond it becomes a clickable **More…** entry that opens the
   folder in Explorer, so the overflow is a door rather than a dead end.
-- A half-second deadline and a 2000-node ceiling per submenu opening. This is what stops a `folder`
-  pointing at a disconnected network share from hanging the menu; you get the truncation entry
-  instead.
+- Time: a network share gets half a second to answer, and a folder two seconds to be read. After that
+  you get the **More…** entry instead of the contents, so a `folder` on a disconnected share cannot hang
+  the menu. Neither can the icon of any other entry on that share: it shows a stand-in until the share
+  is back.
 
 ### Shell submenus
 
@@ -396,6 +399,9 @@ Four submenus list things that are not directories at all, so they cannot come f
 { "special": "controlPanel" }   // the classic Control Panel applets
 { "special": "allSettings" }    // the modern Settings pages, in eight groups
 ```
+
+`limit` applies to the first three as well. With more than 200 applications installed, raise it to see
+them all.
 
 Enumerating the app list takes 100–300 ms, and a menu cannot repaint while it is being filled, so
 the result is cached for five minutes. *Reload config* from the tray clears it (which is also the
@@ -466,24 +472,24 @@ Notes on the parts that are easy to get wrong:
   `--config <path>`, and every one gets its own resident menu and tray icon. Two launches naming the
   same file (in any letter case) still share the one server.
 - **Taskbar location.** A bottom taskbar opens the menu up-and-right, a right taskbar left-and-down,
-  a left taskbar right-and-down and a top taskbar down-and-right. The the menu never overlaps it.
+  a left taskbar right-and-down and a top taskbar down-and-right. The menu never overlaps it.
 - **DPI.** `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` runs before any window exists, which
   removes the need for an application manifest and therefore for any resource tooling. The menu is
   rebuilt whenever the DPI changes, because `WM_MEASUREITEM` is only sent the first time a menu is
   displayed. A menu built at 96 DPI would otherwise keep its old item sizes on a 192 DPI monitor.
-- **Dark mode.** Menu *items* are owner-drawn, so their colours are always correct. The menu
+- **Dark mode.** Menu *items* are owner-drawn, so their colors are always correct. The menu
   *window* (its background and padding) is painted by Windows and stays light in dark mode unless
   asked otherwise, so it is darkened via the documented `SetMenuInfo` route (`hbrBack`). Setting a
   background brush disables theming for the menu, trading Windows 11's rounded corners for a flat
   rectangle. That trade also leaves the popup's 1px nonclient border at its classic light-gray
-  colour, which stands out against a dark fill. A thread-local `WH_CBT` hook catches every popup
+  color, which stands out against a dark fill. A thread-local `WH_CBT` hook catches every popup
   window created while the menu is on screen (the top-level menu and any open submenu alike) and
-  repaints that border in the same subtle grey used for separators, so it blends with the fill
+  repaints that border in the same subtle gray used for separators, so it blends with the fill
   instead of outlining it.
 - **Hot reload** compares the config's mtime and size on every show, about 50 µs. No watcher goroutine,
   and it cannot miss an edit.
-- **Config errors** never produce an empty menu: the parse error, with its line and column, becomes a
-  clickable item that opens the file.
+- **Config errors** never produce an empty menu. It shows the parse error then, with its line and
+  column, and an item that opens the file.
 
 Set `TASKBARMENU_LOG=1` to log startup and reloads to `%TEMP%\taskbarmenu.log` (or set it to a path).
 
@@ -514,8 +520,9 @@ src/
   power.go                lock / sign out / sleep / restart / shut down
   dynamic.go              folder submenus enumerated when opened
   shellenum.go            shell-namespace listing (all apps, drives, ...)
+  share.go                keeps a network share that is not there from freezing the menu
   menu.go                 node tree and HMENU construction
-  lang.go                 UI string table: embed, locale detection, load/merge
+  lang.go                 UI string table: embed, language detection, load/merge
   lang/
     en.json               English UI strings (and the template for a new language)
     *.json                other languages

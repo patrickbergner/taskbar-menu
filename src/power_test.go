@@ -167,3 +167,18 @@ func TestEnablePrivilegeShutdown(t *testing.T) {
 		t.Skipf("SeShutdownPrivilege not available here: %v", err)
 	}
 }
+
+// EWX_SHUTDOWN, which is what the name suggests, leaves the machine running at
+// "it is now safe to turn off your computer".
+func TestExitWindowsFlags(t *testing.T) {
+	const logoff, shutdown, reboot, powerOff, forceIfHung = 0, 1, 2, 8, 0x10
+	for op, want := range map[powerOp]uintptr{
+		opSignOut:  logoff | forceIfHung,
+		opRestart:  reboot | forceIfHung,
+		opShutdown: powerOff | forceIfHung,
+	} {
+		if got := exitWindowsFlags(op); got != want || got&shutdown != 0 {
+			t.Errorf("flags for op %d = %#x, want %#x", op, got, want)
+		}
+	}
+}
